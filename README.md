@@ -1,6 +1,67 @@
 # temperd-blood
 
-An experimental port of `temperd`'s core to Blood `v0.0.20`: actors that keep their state in SQLite, run on one node at a time, and lose nothing they have acknowledged when a node dies. It has no `unsafe` of its own and no C SQLite. It is a language trial, not a server: there is no network listener and no S3 client.
+An experimental port of `temperd`'s core to Blood `v0.0.20`: actors that keep their state in SQLite, run on one node at a time, and lose nothing they have acknowledged when a node dies. It has no `unsafe` of its own and no C SQLite. It runs as a real server: nodes on one machine share a store directory, speak HTTP and JSON, and take over from each other after `kill -9`. It is still a language trial, with no S3 client and no way to say who may call it.
+
+## Quickstart
+
+Build it. The first line is where this machine keeps the compiler.
+
+```sh
+export PATH="/tmp/blood-eval/blood-0.0.20:$PATH"
+blood load .                                   # once per checkout
+blood build pkg/node --release -o /tmp/temperd-blood
+```
+
+Kill a node and watch another process take over its actor, its balance and its pending timer:
+
+```sh
+bash scripts/demo_failover.sh
+```
+
+Run a node of your own and use it:
+
+```sh
+/tmp/temperd-blood serve --node n1 --port 17001 --store /tmp/temperd/store --data /tmp/temperd/n1
+
+curl -d '{"amount":100,"req_id":"r1"}' http://127.0.0.1:17001/actors/acct-1/deposit
+curl -d '{"amount":25,"delay_ms":1500,"req_id":"r2"}' http://127.0.0.1:17001/actors/acct-1/schedule
+curl http://127.0.0.1:17001/actors/acct-1
+```
+
+For more nodes, give each its own `--node`, `--port` and `--data`, and all of them the same `--store` and `--lease-ms`.
+
+Search for broken rules in simulated clusters, by default 64 seeds of 600 steps:
+
+```sh
+/tmp/temperd-blood storm [seeds] [steps] [first_seed]
+```
+
+### Requests
+
+| Request | Body | What it does |
+| --- | --- | --- |
+| `GET /health` | | The node, its boot number, whether it scans for due timers, and how many actors it holds. |
+| `GET /actors/<id>` | | The balance, the key-value rows, the pending timers, the epoch and the last transaction. |
+| `GET /actors/<id>/kv/<key>` | | One value, or `404`. |
+| `POST /actors/<id>/deposit` | `{"amount":100,"req_id":"r1"}` | Adds to the balance. |
+| `POST /actors/<id>/withdraw` | `{"amount":40,"req_id":"r2"}` | Takes from it, or `400` if there is too little. |
+| `POST /actors/<id>/schedule` | `{"amount":25,"delay_ms":1500,"req_id":"r3"}` | Adds to it later, from a timer that survives a crash. |
+| `POST /actors/<id>/kv` | `{"key":"status","value":"live","req_id":"r4"}` | Stores a value. |
+| `POST /actors/<id>/kv_del` | `{"key":"status","req_id":"r5"}` | Removes one. |
+| `POST /actors/<id>/unload` | | Stores the actor and gives up its lease, so any node may take it at once. |
+
+- **`200`** means the change is stored and survives a crash of this node.
+- **`400`** means the request is wrong or cannot be done. A refused `req_id` can be used again.
+- **`503`** with `"retryable":true` means another node holds the actor, or nobody can say what happened. Send the same request again, here or to another node. A `req_id` takes effect once, and a repeat is answered with `"duplicate":true`.
+
+### What to know before relying on it
+
+- **It listens on 127.0.0.1 and lets anyone in.** There are no accounts and no TLS.
+- **The store is a directory on a local disk.** It relies on `flock` and `rename`, which a network file system may not honour.
+- **Nodes do not forward requests.** The `503` names the node that holds the actor.
+- **Stopping a node is the same as killing it.** Nothing is lost, and its actors move once their leases end.
+- **Every write waits for the disk several times**, and a node does one thing at a time. On a Mac Mini one client's write took 37 ms (the median of 100), and three nodes with 24 clients on the same disk stored about 28 changes a second.
+- **A node holds a limited number of actors at once:** 33 with the default lease. Each renews its own lease with a write to disk. When all places are taken, the actor asked least recently makes room.
 
 ## How it works
 
@@ -12,8 +73,9 @@ Each actor is one small SQLite database. A node takes a lease on the actor in th
 | `pkg/storage` | The actor's database on `bsqlite`, the change files, and the restore plan. |
 | `pkg/execution` | When actors load, run, answer and unload, and durable timers that wake an unloaded actor. |
 | `pkg/dst` | A whole cluster in one thread, a ledger to run on it, an audit, and a storm of many clusters at once. |
+| `pkg/node` | The server: an object store in a directory, the ledger and key-value actor, the loop that drives the cores, and HTTP. |
 
-Ownership, storage's coordinator, execution and timers are state machines: events go in, effects come out, and they never touch a clock, a file or a socket. `pkg/dst` carries out the effects, so the simulator runs the real cores and real SQLite files.
+Ownership, storage's coordinator, execution and timers are state machines: events go in, effects come out, and they never touch a clock, a file or a socket. `pkg/dst` carries out the effects in a simulation and `pkg/node` on a real clock, disk and network, so both run the same cores and real SQLite files. `pkg/node` holds no copy of a protocol rule.
 
 ## The simulated cluster
 
@@ -39,14 +101,17 @@ A trace hash (FNV-1a, 64 bits) covers every event, every commit, the effects of 
 
 ## Tests and proofs
 
-188 tests pass:
+211 tests pass:
 
 | Package | Tests | Beyond ordinary tests |
 | --- | --- | --- |
 | `ownership` | 35 | A model checker tries every order of events in a small cluster. |
 | `storage` | 40 | The same for the coordinator. Power is cut at every write and sync of a commit and of a restore, with torn 512-byte sectors. |
-| `execution` | 75 | The same for the actor core and for the timer core. |
+| `execution` | 76 | The same for the actor core and for the timer core. |
 | `dst` | 38 | Seeds 0 to 15 give the same trace run in turn and at once, with no broken rule. 30 tests replay named races, below. |
+| `node` | 22 | Whole nodes over one store on a clock the test moves, eight threads that race for one key, and a server on a real socket. |
+
+`scripts/demo_failover.sh` checks the same with two real processes and `kill -9`.
 
 The model checks are complete only for the small clusters they describe. They and the storm are also run with bugs planted on purpose, which they must catch. For the storm, out of 10,000 seeds of 1,000 steps each:
 
@@ -140,19 +205,19 @@ It scales with the fast cores and gains less after them. With 256 clusters of 1,
 
 A step is one event, such as a message arriving or a clock tick, so most steps do not touch SQLite. These numbers say how fast the simulator searches. They are not the throughput of a server, and Rust `temperd-dst` was not timed for comparison.
 
-## Run it
+## Run the tests and the storm
 
 ```sh
 export PATH="/tmp/blood-eval/blood-0.0.20:$PATH"
 blood load .                                   # once per checkout
-blood test pkg/ownership/ pkg/storage/ pkg/execution/ pkg/dst/
-blood build dst.main --release -o /tmp/temperd-blood-storm
-/tmp/temperd-blood-storm                       # 64 seeds, 600 steps
-/tmp/temperd-blood-storm 1000 1000             # SEEDS STEPS
-/tmp/temperd-blood-storm 1 1000 9940           # one seed again: SEEDS STEPS FIRST_SEED
+blood test pkg/ownership pkg/storage pkg/execution pkg/dst pkg/node
+blood build pkg/node --release -o /tmp/temperd-blood
+/tmp/temperd-blood storm                       # 64 seeds, 600 steps
+/tmp/temperd-blood storm 1000 1000             # SEEDS STEPS
+/tmp/temperd-blood storm 1 1000 9940           # one seed again: SEEDS STEPS FIRST_SEED
 ```
 
-It exits 1 if a rule broke or the two ways differ. `BLOOD_THREADS` sets the number of threads.
+The storm exits 1 if a rule broke or the two ways differ. `BLOOD_THREADS` sets the number of threads.
 
 ## What driving the cores taught
 

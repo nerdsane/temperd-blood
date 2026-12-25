@@ -1,0 +1,14 @@
+Package {
+    name: "node"
+    version: "0.1.0"
+    src: "."
+    entry: "node.main"
+    deps: [
+        Dep { name: "ownership", caps: [] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "execution", caps: [] }
+        Dep { name: "dst", caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
+}

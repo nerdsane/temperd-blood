@@ -1,0 +1,722 @@
+/// One node: the ownership, storage, execution and timer cores, driven over a shared store and real
+/// SQLite files by the system's clock.
+///
+/// It is the same loop as `pkg/dst/cluster.blood` without the faults. An event goes into a core, and
+/// every effect is carried out here and answered with the event its core asks for. Bucket requests
+/// finish before the next event, so their answers wait in the same queue. No protocol rule is decided
+/// in this file.
+///
+/// If anything goes wrong with an actor's file or its history, this node gives the actor up. Whoever
+/// was waiting hears that the outcome is unknown, and the next load starts again from the store.
+namespace node
+
+/// The nodes this store has met, by number, and how often each has started.
+priv const NODES_KEY: str = "nodes.json"
+
+@derive(Eq, Show, std.Json)
+priv struct NodeRecord { name: str, boot: u64 }
+
+/// Wake keys one listing returns at most.
+priv const LIST_PAGE: u64 = 1_000
+
+/// How often the cores are told the time.
+pub const TICK_MS: u64 = 25
+
+/// Milliseconds one lease renewal may take. It was 5 to 9 on an Apple laptop's disk.
+priv const RENEWAL_MS: u64 = 10
+
+@derive(Copy)
+priv enum Leaving {
+    No,
+    /// Waiting for the store to hold every change file.
+    Storing { work: u64 },
+    /// The database is closed and the lease is on its way back.
+    Releasing { work: u64 },
+}
+
+/// What the driver remembers about one actor, between one core's effect and another's answer.
+priv struct Desk {
+    actor: str,
+    /// The activation storage holds, or 0.
+    epoch: u64 = 0,
+    loading: Option<u64> = .None,
+    leaving: Leaving = .No,
+    run: Option<OpenRun> = .None,
+    /// When a client last sent it something.
+    asked_ms: u64 = 0,
+}
+
+/// An actor's open database.
+priv linear struct OpenDb { actor: str, db: storage.ActorDb }
+
+priv enum NodeEvent {
+    Own { event: ownership.Event },
+    Store { event: storage.Event },
+    Core { input: execution.Input },
+}
+
+pub linear struct Engine {
+    priv name: str,
+    priv id: ownership.NodeId,
+    priv bucket: FsBucket,
+    /// The directory of this node's SQLite files.
+    priv data: str,
+    priv own: ownership.Ownership,
+    priv store: storage.Storage,
+    priv exec: execution.Execution,
+    priv timers: execution.Timers,
+    /// Sorted by actor.
+    priv desks: Vec<Desk>,
+    /// Actors this node can keep leases for.
+    priv places: u64,
+    priv dbs: Vec<OpenDb>,
+    /// Node names by number, as last read.
+    priv nodes: Vec<str>,
+    /// The latest time seen. The system may set its clock back, and the cores must not notice.
+    priv clock: u64,
+    priv ticked_at: u64,
+    priv next_id: u64,
+    /// Unloads that clients asked for and wait on.
+    priv leavers: Vec<(str, u64)>,
+    priv answers: Vec<(u64, Answer)>,
+    /// What went wrong, for whoever runs this node.
+    priv troubles: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StartError {
+    /// The lease time is too short to renew a lease in.
+    LeaseTooShort,
+    /// `nodes.json` does not read back.
+    BadRegistry,
+}
+
+/// What `GET /health` says.
+@derive(Eq, Show, std.Json)
+pub struct Health { ok: bool = true, node: str, boot: u64, is_scanner: bool, actors: u64 }
+
+/// Join the store at `root` as `name`, and keep SQLite files under `data`.
+///
+/// Every node of one store has to be given the same `lease_ms`.
+pub fn Engine.open(name: str, root: str, data: str, lease_ms: u64) -> Engine needs { std.sys.Clock, std.sys.Fs } fails { StartError, std.sys.IoError } {
+    let timing = ownership.Timing {
+        lease_ms,
+        renew_before_ms: lease_ms * 2 / 3,
+        request_ms: std.num.min(lease_ms / 4, 2_000),
+        retry_ms: lease_ms / 40,
+        skew_ms: lease_ms / 10,
+    }
+    // A bad time is refused before the store hears of this node.
+    let _ = ownership.Ownership.new(ownership.NodeId { node: 0, boot: 1 }, timing) catch { ownership.BadTiming { .. } => fail StartError.LeaseTooShort }
+    std.sys.Fs.make_dir_all(data)?
+    let bucket = FsBucket.open(root)?
+    let (id, nodes) = register(bucket, name)?
+    let own = ownership.Ownership.new(id, timing) catch { ownership.BadTiming { .. } => fail StartError.LeaseTooShort }
+    // Each loaded actor renews its lease with a write that reaches the disk, three times a lease. This
+    // many keep the disk busy half the time.
+    let places = std.num.max(lease_ms / 3 / RENEWAL_MS / 2, 1)
+    let e = Engine {
+        name: name.clone(),
+        id,
+        bucket,
+        data: data.clone(),
+        own,
+        store: storage.Storage.new(.{}),
+        exec: execution.Execution.new(.{ actor_limit: places, idle_ms: 10_000, check_retry_ms: 50 }),
+        timers: execution.Timers.new(
+            .{
+                scan_ms: 500,
+                scanner_renew_ms: lease_ms / 3,
+                scanner_expiry_ms: lease_ms,
+                rewake_ms: 500,
+                rewake_cap_ms: 2_000,
+                entry_retry_ms: 50,
+                entry_limit_ms: 5_000,
+            },
+            id.node << 32 | id.boot,
+        ),
+        desks: [],
+        places,
+        dbs: Vec.new_linear<OpenDb>(),
+        nodes,
+        clock: 0,
+        ticked_at: 0,
+        next_id: 1,
+        leavers: [],
+        answers: [],
+        troubles: [],
+    }
+    e.feed(.Core(.Exec(.LeaseReady)))
+    e.feed(.Core(.Timer(.LeaseReady)))
+    e
+}
+
+/// Let go of everything at once, as if the process had died. Other nodes wait until the leases end.
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+    let Engine { dbs, .. } = move e
+    Vec.drain_with(move dbs) { move x => OpenDb.close(move x) }
+}
+
+priv fn OpenDb.close(move x: OpenDb) needs { std.sys.Fs } {
+    let OpenDb { db, .. } = move x
+    storage.ActorDb.close(move db)
+}
+
+/// Count this start under the node's name. A name keeps its number, and no two starts share a boot.
+priv fn register(bucket: FsBucket, name: str) -> (ownership.NodeId, Vec<str>) needs { std.sys.Fs } fails { StartError, std.sys.IoError } {
+    loop {
+        let found = bucket.get(NODES_KEY)?
+        let known: Vec<NodeRecord> = if found is .Some(object) { read_nodes(object.body)? } else { [] }
+        let node = known.find_index({ r => r.name == name }) ?? known.len()
+        if node == known.len() { known.push(NodeRecord { name: name.clone(), boot: 0 }) }
+        known[node].boot += 1
+        let body = std.bytes.of_str(std.json.encode(known))
+        let stored = match found {
+            .None => bucket.put_if_absent(NODES_KEY, body)?.is_some(),
+            .Some(object) => bucket.put_if_match(NODES_KEY, object.etag, body)? is .Stored { .. },
+        }
+        if stored { return (ownership.NodeId { node, boot: known[node].boot }, [r.name.clone() for r in known]) }
+    }
+}
+
+priv fn read_nodes(body: Vec<u8>) -> Vec<NodeRecord> fails { StartError } {
+    std.json.decode_bytes<Vec<NodeRecord>>(body) catch { std.json.Bad { .. } => fail StartError.BadRegistry }
+}
+
+/// The name behind a node's number. A node that joined later than this one is looked up once.
+priv fn Engine.node_name(mut e: Engine, node: u64) -> str needs { std.sys.Fs } {
+    if node >= e.nodes.len() {
+        let found = (try e.bucket.get(NODES_KEY)).ok() ?? .None
+        if found is .Some(object) && (try read_nodes(object.body)) is .Ok(known) { e.nodes = [r.name.clone() for r in known] }
+    }
+    if node < e.nodes.len() { e.nodes[node].clone() } else { "number $node" }
+}
+
+// ---- What the server asks of it ----
+
+/// The actor with this name, or `.None` if the store or the disk could not hold it.
+pub fn actor_id(name: str) -> Option<ownership.ActorId> {
+    let id = ownership.ActorId.new(name) catch { ownership.BadActorId.Empty | ownership.BadActorId.TooLong => return .None }
+    let wake = execution.wake_key(execution.EntryName { minute_ms: 0, actor: name.clone(), epoch: 1, sequence: 1 })
+    let fits = key_fits(ownership.lease_key(id)) && key_fits(storage.list_prefix(name)) && key_fits(wake)
+        && "${db_name(name, std.u64.MAX)}-journal".len() <= NAME_MAX
+    if fits { .Some(id) } else { .None }
+}
+
+/// Send a command to an actor that `actor_id` accepts, and load it here if nobody has it. The answer
+/// comes from `take_answers` under the number this returns.
+pub fn Engine.tell(mut e: Engine, actor: str, command: Command) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    // A long queue of requests must not keep leases from being renewed.
+    e.tick()
+    e.make_room(actor)
+    let i = e.desk(actor)
+    e.desks[i].asked_ms = e.now()
+    let id = e.take_id()
+    let message = execution.Message { id, body: std.bytes.of_str(std.json.encode(command)) }
+    e.feed(.Core(.Exec(.Deliver { actor: actor.clone(), message })))
+    id
+}
+
+/// Store the actor's last changes, close its file and give its lease back. Answered like `tell`.
+pub fn Engine.unload(mut e: Engine, actor: str) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    e.tick()
+    let id = e.take_id()
+    if e.exec.stage(actor) == .Unloaded {
+        e.answers.push((id, unloaded(actor, false)))
+    } else {
+        e.leavers.push((actor.clone(), id))
+        if !e.send_away(actor) {
+            e.leavers.retain { l => l.1 != id }
+            e.answers.push((id, Answer.retry("the actor is busy")))
+        }
+    }
+    id
+}
+
+/// Unload an actor that has nothing to do. False if it has something, or is not here.
+priv fn Engine.send_away(mut e: Engine, actor: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(effect) = e.exec.unload(actor) else { return false }
+    let todo = std.VecDeque.new<NodeEvent>()
+    e.exec_effect(effect, mut todo)
+    e.run(mut todo)
+    true
+}
+
+/// If every place is taken and this actor needs one, the actor that has gone longest without a request
+/// gives up its own.
+priv fn Engine.make_room(mut e: Engine, actor: str) needs { std.sys.Clock, std.sys.Fs } {
+    if e.exec.stage(actor) != .Unloaded { return }
+    let here: Vec<(u64, str)> = [(d.asked_ms, d.actor.clone()) for d in e.desks if e.exec.stage(d.actor) != .Unloaded]
+    if here.len() < e.places { return }
+    here.sort()
+    for (_, other) in here { if e.send_away(other) { return } }
+}
+
+/// The answers that are ready, each once, with the numbers `tell` and `unload` gave them.
+pub fn Engine.take_answers(mut e: Engine) -> Vec<(u64, Answer)> {
+    std.mem.replace(mut e.answers, [])
+}
+
+/// What went wrong since the last call.
+pub fn Engine.take_troubles(mut e: Engine) -> Vec<str> { std.mem.replace(mut e.troubles, []) }
+
+/// Tell the cores the time, unless they were told less than `TICK_MS` ago. Timers fire from here.
+pub fn Engine.tick(mut e: Engine) needs { std.sys.Clock, std.sys.Fs } {
+    let now = e.now()
+    if now < e.ticked_at + TICK_MS { return }
+    e.ticked_at = now
+    e.feed(.Own(.Timer))
+    e.feed(.Store(.Tick))
+    e.feed(.Core(.Exec(.Tick)))
+    e.feed(.Core(.Timer(.Tick)))
+}
+
+pub fn Engine.health(mut e: Engine) -> Health needs { std.sys.Clock } {
+    let now = e.now()
+    let actors = e.desks.filter({ d => e.exec.epoch(d.actor).is_some() }).len()
+    Health { node: e.name.clone(), boot: e.id.boot, is_scanner: e.timers.is_scanner(now), actors }
+}
+
+@derive(std.Json)
+priv struct Unloaded { ok: bool = true, actor: str, unloaded: bool }
+
+priv fn unloaded(actor: str, was_loaded: bool) -> Answer {
+    Answer { status: 200, body: std.json.encode(Unloaded { actor: actor.clone(), unloaded: was_loaded }) }
+}
+
+priv fn Engine.take_id(mut e: Engine) -> u64 {
+    e.next_id += 1
+    e.next_id - 1
+}
+
+// ---- The loop ----
+
+/// Milliseconds since 1970, and never less than before.
+priv fn Engine.now(mut e: Engine) -> u64 needs { std.sys.Clock } {
+    let wall = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+    e.clock = std.num.max(e.clock, wall)
+    e.clock
+}
+
+/// Where the actor's desk is. The first time an actor is seen, it gets one.
+priv fn Engine.desk(mut e: Engine, actor: str) -> u64 {
+    let lo: u64 = 0
+    let hi = e.desks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if e.desks[mid].actor < actor { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == e.desks.len() || e.desks[lo].actor != actor { e.desks.insert(lo, Desk { actor: actor.clone() }) ?? () }
+    lo
+}
+
+priv fn Engine.db(e: Engine, actor: str) -> Option<u64> { e.dbs.find_index { x => x.actor == actor } }
+
+priv fn Engine.feed(mut e: Engine, move event: NodeEvent) needs { std.sys.Clock, std.sys.Fs } {
+    let todo = std.VecDeque.new<NodeEvent>()
+    todo.push_back(event)
+    e.run(mut todo)
+}
+
+/// Do everything in `todo` and everything that follows from it. The clock is read again for each
+/// event, because the one before may have waited for the disk.
+priv fn Engine.run(mut e: Engine, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Clock, std.sys.Fs } {
+    while todo.pop_front() is .Some(next) {
+        let now = e.now()
+        match move next {
+            .Own { event } => {
+                for effect in move ownership.step(mut e.own, now, event) { e.own_effect(move effect, mut todo) }
+            },
+            .Store { event } => e.store_step(move event, mut todo),
+            .Core { input } => {
+                for output in move execution.step_both(mut e.exec, mut e.timers, now, move input) {
+                    match move output {
+                        .Exec { effect } => e.exec_effect(move effect, mut todo),
+                        .Timer { effect } => e.timer_effect(move effect, mut todo),
+                    }
+                }
+            },
+        }
+    }
+    let gone: Vec<(str, u64)> = e.leavers.filter({ l => e.exec.stage(l.0) != .Unloading })
+    e.leavers.retain { l => e.exec.stage(l.0) == .Unloading }
+    for l in gone { e.answers.push((l.1, unloaded(l.0, true))) }
+}
+
+/// Whether this node may act for the actor at `epoch` right now, by the lease and the clock at this
+/// moment. If not, the ownership core is told the time, so that it says so too.
+priv fn Engine.owns(mut e: Engine, actor: str, epoch: u64, mut todo: std.VecDeque<NodeEvent>) -> bool needs { std.sys.Clock } {
+    let now = e.now()
+    let held = actor_id(actor) is .Some(id) && e.own.authority(id, now) == .Some(ownership.Epoch { n: epoch })
+    if !held { todo.push_back(.Own(.Timer)) }
+    held
+}
+
+// ---- Ownership ----
+
+priv fn Engine.own_effect(mut e: Engine, move effect: ownership.Effect, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    match move effect {
+        .Store { id, op } => {
+            // An error says nothing about whether a write happened.
+            let resp = e.lease_op(op) catch { std.sys.IoError { .. } => .Unknown }
+            todo.push_back(.Own(.Reply { id, resp }))
+        },
+        .Acquired { actor, epoch, .. } => {
+            let name = actor.name().to_owned()
+            let i = e.desk(name)
+            e.desks[i].epoch = epoch.n
+            todo.push_back(.Store(.Activate { actor: name, epoch: epoch.n }))
+        },
+        .Renewed { .. } => {},
+        .Denied { actor, why } => {
+            let name = actor.name().to_owned()
+            let i = e.desk(name)
+            let reason: execution.RefuseReason = match why {
+                .HeldBy { holder, .. } => .Moved { node: holder.node },
+                .Unavailable => .LoadFailed { error: "the store gave no clear answer" },
+                .Releasing => .LoadFailed { error: "this node is giving the actor back" },
+                .Cancelled => .LoadFailed { error: "the claim was cancelled" },
+                .EpochExhausted => .LoadFailed { error: "the actor has no epochs left" },
+            }
+            if e.desks[i].loading.take() is .Some(work) {
+                todo.push_back(.Core(.Exec(.LoadFailed { actor: name, work, reason })))
+            }
+        },
+        // A release from here fences too, and its actor has already been dropped.
+        .Fenced { actor, epoch, why } => if why != .Released { e.lose(actor.name().to_owned(), epoch.n, mut todo) },
+        .Released { actor, .. } => e.left(actor.name().to_owned(), mut todo),
+    }
+}
+
+priv fn Engine.lease_op(e: Engine, op: ownership.StoreOp) -> ownership.StoreResp needs { std.sys.Fs } fails { std.sys.IoError } {
+    match op {
+        .Get { key } => match e.bucket.get(key)? {
+            .Some(object) => .Ok { etag: object.etag.clone(), body: object.body.clone() },
+            .None => .NotFound,
+        },
+        .PutIfAbsent { key, body } => match e.bucket.put_if_absent(key, body)? {
+            .Some(etag) => .Ok { etag: etag.clone(), body: [] },
+            .None => .PreconditionFailed,
+        },
+        .PutIfMatch { key, etag, body } => match e.bucket.put_if_match(key, etag, body)? {
+            .Stored { etag: next } => .Ok { etag: next.clone(), body: [] },
+            .Changed => .PreconditionFailed,
+            .Missing => .NotFound,
+        },
+        .Delete { key } => {
+            e.bucket.delete(key)?
+            .Ok { etag: "", body: [] }
+        },
+    }
+}
+
+/// This node is no longer the owner. Everything it holds for the actor goes, unanswered.
+priv fn Engine.lose(mut e: Engine, actor: str, epoch: u64, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    let i = e.desk(actor)
+    if e.desks[i].leaving is .Releasing { .. } {
+        // Its state is stored and its database is closed, so the unload is done all the same.
+        e.left(actor, mut todo)
+        return
+    }
+    if e.desks[i].epoch != epoch { return }
+    e.close_db(actor)
+    let asked_ms = e.desks[i].asked_ms
+    let desk = std.mem.replace(mut e.desks[i], Desk { actor: actor.clone(), asked_ms })
+    todo.push_back(.Store(.Release { actor: actor.clone(), epoch }))
+    if desk.loading is .Some(work) {
+        todo.push_back(.Core(.Exec(.LoadFailed { actor: actor.clone(), work, reason: .Fenced })))
+    } else {
+        todo.push_back(.Core(.Exec(.LeaseLost { actor: actor.clone(), epoch })))
+    }
+}
+
+/// Give up an activation that cannot go on, and its lease with it.
+priv fn Engine.abandon(mut e: Engine, actor: str, epoch: u64, why: str, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    let i = e.desk(actor)
+    if e.desks[i].epoch != epoch { return }
+    e.troubles.push("gave up $actor at epoch $epoch: $why")
+    e.lose(actor, epoch, mut todo)
+    if actor_id(actor) is .Some(id) { todo.push_back(.Own(.Release { actor: id })) }
+}
+
+/// The lease is given back, or was lost on the way: either way the unload has ended.
+priv fn Engine.left(mut e: Engine, actor: str, mut todo: std.VecDeque<NodeEvent>) {
+    let i = e.desk(actor)
+    let .Releasing { work } = e.desks[i].leaving else { return }
+    e.desks[i].leaving = .No
+    todo.push_back(.Core(.Exec(.Unloaded { actor: actor.clone(), work })))
+}
+
+priv fn Engine.close_db(mut e: Engine, actor: str) needs { std.sys.Fs } {
+    let .Some(i) = e.db(actor) else { return }
+    if e.dbs.try_remove(i) is .Some(x) { OpenDb.close(move x) }
+}
+
+// ---- Storage ----
+
+priv fn Engine.store_step(mut e: Engine, move event: storage.Event, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Clock, std.sys.Fs } {
+    let about: str = event_actor(event)
+    let now = e.now()
+    for effect in move e.store.step(now, move event) {
+        match move effect {
+            .Send { id, op } => {
+                let reply = e.file_op(op) catch { std.sys.IoError { .. } => .Failed }
+                todo.push_back(.Store(.Completed { id, reply }))
+            },
+            .Install { actor, epoch, frames } => {
+                let i = e.desk(actor)
+                if e.desks[i].epoch != epoch { continue }
+                try {
+                    let base = e.install(actor, epoch, frames)?
+                    todo.push_back(.Store(.Installed { actor: actor.clone(), epoch, base }))
+                } catch {
+                    std.sys.IoError { path, .. } => e.abandon(actor, epoch, "$path could not be read or removed", mut todo),
+                    why => e.abandon(actor, epoch, "its file could not be rebuilt: $why", mut todo),
+                }
+            },
+            .Restored { actor, epoch, txid } => {
+                let i = e.desk(actor)
+                let .Some(work) = e.desks[i].loading else { continue }
+                try {
+                    let timers = e.saved_timers(actor)?
+                    e.desks[i].loading = .None
+                    todo.push_back(.Core(.Exec(.Loaded { actor: actor.clone(), work, epoch, seq: txid, timers })))
+                } catch {
+                    BadActor { row } => e.abandon(actor, epoch, "its row $row does not read back", mut todo),
+                    why => e.abandon(actor, epoch, "its timers could not be read: $why", mut todo),
+                }
+            },
+            .Durable { actor, epoch, txid } => todo.push_back(.Core(.Exec(.FrameDurable { actor, epoch, seq: txid }))),
+            .Refused { actor, epoch, reason } => {
+                let i = e.desk(actor)
+                // An answer that crossed with a fence may be refused. Anything else must not go on.
+                if e.desks[i].epoch == epoch { e.abandon(actor, epoch, "storage refused: $reason", mut todo) }
+            },
+            .Failed { actor, epoch, reason } => e.abandon(actor, epoch, "storage gave up: $reason", mut todo),
+        }
+    }
+    // A snapshot of what was already durable is stored without a `Durable`, so an unload that waits
+    // for it has to ask after each step.
+    if !about.is_empty() { e.try_leave(about, mut todo) }
+}
+
+/// The actor whose files an event is about, or an empty name.
+priv fn event_actor(event: storage.Event) -> str {
+    match event {
+        .Completed { id, .. } => id.actor.clone(),
+        .Committed { frame } => frame.actor.clone(),
+        .Activate { .. } | .Installed { .. } | .Tick | .Fence { .. } | .Release { .. } => "",
+    }
+}
+
+priv fn Engine.file_op(e: Engine, op: storage.StoreOp) -> storage.StoreReply needs { std.sys.Fs } fails { std.sys.IoError } {
+    match op {
+        .PutAbsent { key, bytes } => if e.bucket.put_if_absent(key, bytes)?.is_some() { .Stored } else { .Conflict },
+        .Get { key } => match e.bucket.get(key)? {
+            .Some(object) => .Found { bytes: object.body.clone() },
+            .None => .Missing,
+        },
+        .List { prefix, token } => {
+            let page = e.bucket.list(prefix, token, LIST_PAGE)?
+            let next: Option<str> = if page.more { .Some(page.keys[page.keys.len() - 1].clone()) } else { .None }
+            .Listed { keys: page.keys, next }
+        },
+    }
+}
+
+/// Build the actor's SQLite file for this epoch from the store. Files of its older epochs go: the
+/// store holds all that was ever acknowledged from them.
+priv fn Engine.install(mut e: Engine, actor: str, epoch: u64, frames: Vec<storage.Frame>) -> Option<storage.Frame> needs { std.sys.Fs } fails { storage.DbError, std.sys.IoError } {
+    e.close_db(actor)
+    for entry in std.sys.Fs.list(e.data)? {
+        if epoch_of_file(actor, entry.name) is .Some(old) && old <= epoch { std.sys.Fs.remove("${e.data}/${entry.name}")? }
+    }
+    let db = storage.ActorDb.recover("${e.data}/${db_name(actor, epoch)}", actor, epoch, frames)?
+    errdefer storage.ActorDb.close(move db)
+    let base = db.snapshot()?
+    e.dbs.push_linear(OpenDb { actor: actor.clone(), db })
+    base
+}
+
+priv fn db_name(actor: str, epoch: u64) -> str { "${file_name(actor)}-e$epoch.db" }
+
+/// The epoch in the name of one of this actor's SQLite files, or of a journal beside it.
+priv fn epoch_of_file(actor: str, file: str) -> Option<u64> {
+    let start = "${file_name(actor)}-e"
+    if !file.starts_with(start) { return .None }
+    let epoch = (try std.num.parse_u64(file[start.len()..file.len()].clone().split(".")[0])).ok()?
+    let name = db_name(actor, epoch)
+    if file == name || file == "$name-journal" { .Some(epoch) } else { .None }
+}
+
+priv fn Engine.saved_timers(mut e: Engine, actor: str) -> execution.TimerChange needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let .Some(i) = e.db(actor) else { fail storage.DbError.NotInitialized }
+    load_ledger(mut e.dbs[i].db)?.table.change()
+}
+
+// ---- Execution ----
+
+priv fn Engine.exec_effect(mut e: Engine, move effect: execution.ExecEffect, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Clock, std.sys.Fs } {
+    match move effect {
+        .Load { actor, work } => {
+            let i = e.desk(actor)
+            e.desks[i].loading = .Some(work)
+            if actor_id(actor) is .Some(id) { todo.push_back(.Own(.Acquire { actor: id })) }
+        },
+        .Start { actor, epoch, work, run } => {
+            if !e.owns(actor, epoch, mut todo) { return }
+            let now = e.now()
+            try {
+                let .Some(d) = e.db(actor) else { fail storage.DbError.NotInitialized }
+                let open = handle(mut e.dbs[d].db, e.name, now, work, run)?
+                let result = open.result.clone()
+                let i = e.desk(actor)
+                e.desks[i].run = .Some(open)
+                todo.push_back(.Core(.Exec(.Returned { actor: actor.clone(), work, result })))
+            } catch {
+                BadActor { row } => e.abandon(actor, epoch, "its row $row does not read back", mut todo),
+                why => e.abandon(actor, epoch, "its handler could not read it: $why", mut todo),
+            }
+        },
+        .Commit { actor, epoch, work, edit } => {
+            if !e.owns(actor, epoch, mut todo) { return }
+            e.commit(actor, epoch, work, edit, mut todo) catch { why => e.abandon(actor, epoch, "a commit failed: $why", mut todo) }
+        },
+        .Rollback { actor, work } => {
+            let i = e.desk(actor)
+            e.desks[i].run = .None
+            todo.push_back(.Core(.Exec(.RolledBack { actor, work })))
+        },
+        // The frame, or after a load the snapshot, is on its way already. `Durable` answers this,
+        // unless it came first.
+        .Persist { actor, epoch, seq } => if e.store.is_durable(actor, epoch, seq) {
+            todo.push_back(.Core(.Exec(.FrameDurable { actor, epoch, seq })))
+        },
+        // The second half of the reply gate. The changes are stored, so an owner now was the owner when
+        // they were stored, and the next owner will read them.
+        .CheckLease { actor, epoch, check } => {
+            let i = e.desk(actor)
+            if e.desks[i].epoch != epoch { return }
+            let verdict: execution.LeaseVerdict = if e.owns(actor, epoch, mut todo) { .Current } else { .Lost }
+            todo.push_back(.Core(.Exec(.LeaseChecked { actor, epoch, check, verdict })))
+        },
+        .Reply { message, outcome } => {
+            let answer = match outcome {
+                .Ok { reply } => Answer.decode(reply),
+                .HandlerError { error } => Answer.retry(error),
+                .Unknown => Answer.retry("this node lost the actor, and the request may have taken effect"),
+            }
+            e.answers.push((message, answer))
+        },
+        .Refuse { message, reason } => {
+            let why = e.refusal(reason)
+            e.answers.push((message, Answer.retry(why)))
+        },
+        .Unload { actor, work, .. } => {
+            let i = e.desk(actor)
+            e.desks[i].leaving = .Storing { work }
+            e.try_leave(actor, mut todo)
+        },
+        .Abort { actor, work } => {
+            let i = e.desk(actor)
+            if e.desks[i].run is .Some(run) && run.work == work { e.desks[i].run = .None }
+            todo.push_back(.Core(.Exec(.Aborted { actor, work })))
+        },
+        // These handlers send no messages.
+        .Send { .. } => {},
+        // `step_both` keeps these between the two cores.
+        .PlanEntry { .. } | .TimersLoaded { .. } | .TimersCommitted { .. } | .TimersObserved { .. }
+        | .EntryAbandoned { .. } | .TimersUnloaded { .. } | .RetireEntries { .. } | .WakeRefused { .. } => {},
+    }
+}
+
+priv fn Engine.refusal(mut e: Engine, reason: execution.RefuseReason) -> str needs { std.sys.Fs } {
+    match reason {
+        .Moved { node } => "node ${e.node_name(node)} holds the actor's lease",
+        .LoadFailed { error } => "the actor could not be loaded: $error",
+        .AtCapacity => "this node holds as many actors as it can keep leases for",
+        .MailboxFull => "too many requests are waiting for the actor",
+        .Fenced => "this node lost the actor before the request ran",
+        .NotServing => "this node is not serving",
+    }
+}
+
+/// Commit the open run to SQLite and hand its change file to storage.
+priv fn Engine.commit(mut e: Engine, actor: str, epoch: u64, work: u64, edit: execution.EntryEdit, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Clock, std.sys.Fs } fails { storage.DbError } {
+    let i = e.desk(actor)
+    let .Some(run) = e.desks[i].run.take() else { return }
+    let .Some(d) = e.db(actor) else { fail storage.DbError.NotInitialized }
+    let batch = run.into_batch(edit)
+    if !batch.is_empty() {
+        let frame = e.dbs[d].db.apply(epoch, move batch)?
+        e.store_step(.Committed { frame }, mut todo)
+        if e.store.wants_snapshot(actor) && e.dbs[d].db.snapshot()? is .Some(whole) { e.store_step(.Committed { frame: whole }, mut todo) }
+    }
+    todo.push_back(.Core(.Exec(.Committed { actor: actor.clone(), work, seq: e.dbs[d].db.txid() })))
+}
+
+/// Finish an unload once the store holds everything: close the database, then give the lease back.
+priv fn Engine.try_leave(mut e: Engine, actor: str, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    let i = e.desk(actor)
+    let .Storing { work } = e.desks[i].leaving else { return }
+    if !e.store.may_release(actor) { return }
+    e.close_db(actor)
+    let epoch = e.desks[i].epoch
+    e.desks[i] = Desk { actor: actor.clone(), leaving: .Releasing { work } }
+    todo.push_back(.Store(.Release { actor: actor.clone(), epoch }))
+    if actor_id(actor) is .Some(id) { todo.push_back(.Own(.Release { actor: id })) }
+}
+
+// ---- Timers ----
+
+priv fn Engine.timer_effect(mut e: Engine, move effect: execution.TimerEffect, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    let answer: execution.TimerEvent = match move effect {
+        .PutEntry { request, key } => {
+            let stored: execution.PutAnswer = try {
+                if e.bucket.put_if_absent(key, [])?.is_some() { .Stored } else { .Exists }
+            } catch { std.sys.IoError { .. } => .Unknown }
+            .EntryPut { request, answer: stored }
+        },
+        // An entry that stays wakes its actor again, and that retires it.
+        .DeleteEntry { key } => {
+            e.bucket.delete(key) catch { std.sys.IoError { path, .. } => e.troubles.push("could not delete $path") }
+            return
+        },
+        .ListEntries { request, after } => {
+            let listed: execution.ListAnswer = try {
+                let page = e.bucket.list(execution.WAKE_PREFIX, after, LIST_PAGE)?
+                .Listed { keys: page.keys, more: page.more }
+            } catch { std.sys.IoError { .. } => .Failed }
+            .Listed { request, answer: listed }
+        },
+        .ReadScanner { request } => {
+            let found: execution.ScannerAnswer = try {
+                if e.bucket.get(execution.SCANNER_KEY)? is .Some(object) { read_scanner(object) } else { .Missing }
+            } catch { std.sys.IoError { .. } => .Unknown }
+            .ScannerRead { request, answer: found }
+        },
+        .WriteScanner { request, expect, record } => {
+            let body = std.bytes.of_str(std.json.encode(record))
+            let stored = try {
+                match expect {
+                    .Some(etag) => e.bucket.put_if_match(execution.SCANNER_KEY, etag, body)? is .Stored { .. },
+                    .None => e.bucket.put_if_absent(execution.SCANNER_KEY, body)?.is_some(),
+                }
+            } catch { std.sys.IoError { .. } => false }
+            .ScannerWritten { request, stored }
+        },
+        // Nodes do not talk to each other, so the scanner's node tries to load the actor itself. If
+        // another node holds it, the lease says no, and that node fires the timer.
+        .Wake { actor, entry } => .WakeArrived { actor, entry },
+        // `step_both` keeps these between the two cores.
+        .Load { .. } | .Due { .. } | .Reconcile { .. } | .Cleanup { .. } | .Planned { .. }
+        | .EntryStored { .. } | .EntryFailed { .. } => return,
+    }
+    todo.push_back(.Core(.Timer(answer)))
+}
+
+priv fn read_scanner(object: Object) -> execution.ScannerAnswer {
+    try {
+        .Found { etag: object.etag.clone(), record: std.json.decode_bytes<execution.ScannerRecord>(object.body)? }
+    } catch { std.json.Bad { .. } => .Unreadable { etag: object.etag.clone() } }
+}

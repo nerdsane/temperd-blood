@@ -3,7 +3,7 @@ namespace dst
 /// Each way of running is timed this often, in turn, and the middle time counts.
 priv const ROUNDS: u64 = 5
 
-priv const USAGE: str = "usage: temperd-blood-storm [SEEDS] [STEPS] [FIRST_SEED]"
+priv const USAGE: str = "give a storm up to three numbers: SEEDS STEPS FIRST_SEED"
 
 /// The `i`th argument as a number above zero, or `fallback` if there is none.
 priv fn count_arg(args: Vec<str>, i: u64, fallback: u64) -> Option<u64> {
@@ -41,9 +41,8 @@ priv fn show_speed(name: str, t: Totals, ns: u64) needs { std.sys.Stdio } {
 }
 
 /// Run a storm both ways, compare every trace, and say how fast each was. Exits 1 if a rule broke or
-/// the two ways differ.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
+/// the two ways differ, and 2 if `args` are not SEEDS, STEPS and FIRST_SEED.
+pub fn storm(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     let .Some(seeds) = count_arg(args, 0, 64) else { say(USAGE); return 2 }
     let .Some(steps) = count_arg(args, 1, 600) else { say(USAGE); return 2 }
     let .Some(first) = count_arg(args, 2, 0) else { say(USAGE); return 2 }
@@ -60,10 +59,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let t0 = std.perf.now_ns()
         let one = run_in_turn(plan)
         let t1 = std.perf.now_ns()
-        let all = provide { std.tasks.PoolTasks } {
-            width = std.tasks.Tasks.width()
-            run_at_once(plan)
-        }
+        width = std.tasks.Tasks.width()
+        let all = run_at_once(plan)
         let t2 = std.perf.now_ns()
         turn_ns.push(t1 - t0)
         once_ns.push(t2 - t1)
@@ -89,4 +86,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     say("")
     say("trace in turn ${show_hex(t.trace)}   at once ${show_hex(Totals.of(at_once).trace)}   ${if same { "identical, seed by seed" } else { "DIFFERENT" }}")
     if same && t.violations == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { storm(std.os.args()) }
 }

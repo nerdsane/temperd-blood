@@ -1,0 +1,100 @@
+/// As much of HTTP/1.1 as a JSON API needs: requests with a `Content-Length` body or none, answered in
+/// order on a connection that stays open. It works on bytes and touches no socket.
+namespace node
+
+/// One request. `path` is as the client sent it, without the query.
+@derive(Eq, Show)
+pub struct Request { pub method: str, pub path: str, pub body: Vec<u8>, pub keep_alive: bool }
+
+@derive(Eq, Show)
+pub enum Parsed {
+    /// More bytes have to come.
+    Partial,
+    /// A whole request, in the first `used` bytes.
+    Whole { request: Request, used: u64 },
+    /// Nothing after this can be trusted to start a request, so answer and close.
+    Bad { answer: Answer },
+}
+
+/// A request line and headers are read into memory before anything is known about them, and so is a
+/// body, so both need an end.
+pub const HEAD_MAX: u64 = 16_384
+pub const BODY_MAX: u64 = 1_048_576
+
+/// The first request in what a connection has sent.
+pub fn parse_request(sent: [u8]) -> Parsed {
+    let .Some(end) = head_end(sent) else {
+        return if sent.len() > HEAD_MAX { bad(431, "the request's headers are too long") } else { .Partial }
+    }
+    if end > HEAD_MAX { return bad(431, "the request's headers are too long") }
+    let head = std.text.from_utf8_slice(sent[0..end]) catch { std.Malformed { .. } => return bad(400, "the request's headers are not UTF-8") }
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[1].starts_with("/") { return bad(400, "the request line does not read as METHOD /path HTTP/1.1") }
+    if first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0" { return bad(505, "this server speaks HTTP/1.1") }
+
+    let length: Option<u64> = .None
+    let keep_alive = first[2] == "HTTP/1.1"
+    for line in lines[1..lines.len()] {
+        let .Some(colon) = std.bytes.of_str(line).find_index({ b => b == ':' }) else { return bad(400, "a header has no colon") }
+        let name = line[0..colon].clone()
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name.is_empty() || name.contains(" ") || name.contains("\t") { return bad(400, "a header's name has a space in it") }
+        if is_header(name, "transfer-encoding") { return bad(501, "send the body with a Content-Length") }
+        if is_header(name, "connection") {
+            if is_header(value, "close") { keep_alive = false }
+            if is_header(value, "keep-alive") { keep_alive = true }
+        }
+        if is_header(name, "content-length") {
+            let odd = value.is_empty() || std.bytes.of_str(value).any({ b => b < '0' || b > '9' })
+            let n = std.num.parse_u64(value) ?? std.u64.MAX
+            if odd { return bad(400, "the Content-Length is not a number") }
+            // Two lengths would let two readers disagree on where the next request starts.
+            if length is .Some(other) && other != n { return bad(400, "there are two Content-Lengths") }
+            length = .Some(n)
+        }
+    }
+    let size = length ?? 0
+    if size > BODY_MAX { return bad(413, "the body is longer than $BODY_MAX bytes") }
+    let used = end + 4 + size
+    if sent.len() < used { return .Partial }
+    let body: Vec<u8> = [b for b in sent[end + 4..used]]
+    .Whole { request: Request { method: first[0].clone(), path: first[1].split("?")[0].clone(), body, keep_alive }, used }
+}
+
+/// Where the blank line that ends the headers starts.
+priv fn head_end(sent: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= sent.len() && i <= HEAD_MAX {
+        if sent[i] == '\r' && sent[i + 1] == '\n' && sent[i + 2] == '\r' && sent[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_header(text: str, name: str) -> bool { std.text.eq_ignore_ascii_case(text, name) }
+
+priv fn bad(status: u64, reason: str) -> Parsed { .Bad { answer: Answer.refuse(status, reason) } }
+
+/// The answer as bytes to send. Every body is JSON and ends in a newline, which is kind to a terminal.
+pub fn write_response(mut out: std.bytes.Bytes, answer: Answer, keep_alive: bool) {
+    out.push_str("HTTP/1.1 ${answer.status} ${phrase(answer.status)}\r\nContent-Type: application/json\r\nContent-Length: ${answer.body.len() + 1}\r\n")
+    if !keep_alive { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n${answer.body}\n")
+}
+
+priv fn phrase(status: u64) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Answer",
+    }
+}

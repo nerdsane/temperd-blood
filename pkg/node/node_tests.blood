@@ -1,0 +1,367 @@
+/// The node from the outside: whole engines that share a store, the HTTP bytes and routes, and one
+/// server over a real socket. In most of these the test moves the clock, so a lease ends when it says so.
+/// `scripts/demo_failover.sh` does the same with two processes and `kill -9`.
+namespace node
+
+priv const LEASE_MS: u64 = 1_500
+
+/// Let time pass on a node, a tick at a time. Nobody asks it for anything.
+priv fn pass(mut e: Engine, ms: u64) needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    for _ in 0..ms / TICK_MS {
+        std.sys.Clock.Test.advance(std.time.millis(TICK_MS.to_i64()))
+        e.tick()
+    }
+}
+
+/// The answer to one request, however many ticks it takes.
+priv fn answer_to(mut e: Engine, id: u64) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    for _ in 0..400 {
+        for (at, answer) in e.take_answers() { if at == id { return answer.clone() } }
+        pass(mut e, TICK_MS)
+    }
+    Answer.refuse(500, "no answer came")
+}
+
+priv fn ask(mut e: Engine, actor: str, command: Command) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    let id = e.tell(actor, command)
+    answer_to(mut e, id)
+}
+
+priv fn change(mut e: Engine, actor: str, req_id: str, what: Change) -> Answer needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } {
+    ask(mut e, actor, .Apply { req_id: req_id.clone(), change: what.clone() })
+}
+
+priv fn look(mut e: Engine, actor: str) -> State needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } fails { std.json.Bad } {
+    std.json.decode<State>(ask(mut e, actor, .State).body)?
+}
+
+/// A clock that starts in 2026, like a real one.
+priv fn set_clock() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.nanos(1_798_000_000_000_000_000)) }
+
+test "a dead node's actor moves to another with everything it was told, and its timer fires with nobody asking" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = Engine.open("a", "/store", "/a", LEASE_MS)?
+        defer Engine.close(move a)
+        let b = Engine.open("b", "/store", "/b", LEASE_MS)?
+        defer Engine.close(move b)
+        assert change(mut a, "acct", "r1", .Deposit { amount: 100 }).status == 200
+        assert change(mut a, "acct", "r2", .KvSet { key: "mode", value: "blood" }).status == 200
+        assert change(mut a, "acct", "r3", .Schedule { amount: 25, delay_ms: 2_500 }).status == 200
+        let before = look(mut a, "acct")?
+        assert before.epoch == 1 && before.balance == 100 && before.pending_timers == 1 && before.node == "a"
+
+        // While its owner lives, nobody else answers for it.
+        let refused = ask(mut b, "acct", .State)
+        assert refused.status == 503 && refused.body.contains("node a holds the actor's lease") && refused.body.contains("\"retryable\":true")
+
+        // From here nothing runs on `a`, which is how a killed process looks to `b`.
+        pass(mut b, LEASE_MS + 4_000)
+        assert b.health().is_scanner && b.health().actors == 1
+        let after = look(mut b, "acct")?
+        assert after.epoch == 2 && after.node == "b"
+        assert after.balance == 125 && after.pending_timers == 0 && after.timers_fired == 1
+        assert after.kv.lookup("mode") == .Some("blood")
+
+        // The clients of `a` may ask again without harm.
+        let again = change(mut b, "acct", "r1", .Deposit { amount: 100 })
+        assert again.status == 200 && again.body.contains("\"duplicate\":true") && again.body.contains("\"balance\":125")
+        assert change(mut b, "acct", "r3", .Schedule { amount: 25, delay_ms: 2_500 }).body.contains("\"duplicate\":true")
+        pass(mut b, 4_000)
+        assert look(mut b, "acct")?.balance == 125
+
+        // `a` was only asleep. It has everything in memory and still must not answer from it.
+        assert ask(mut a, "acct", .State).status == 503
+        assert change(mut a, "acct", "r9", .Deposit { amount: 1 }).status == 503
+        assert look(mut b, "acct")?.applied == 3
+        assert a.take_troubles().is_empty() && b.take_troubles().is_empty()
+    }
+}
+
+test "a lease that ends while a request is being served ends the request too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = Engine.open("a", "/store", "/a", LEASE_MS)?
+        defer Engine.close(move a)
+        assert change(mut a, "x", "r1", .Deposit { amount: 5 }).status == 200
+        a.tick()
+        // From here two seconds pass between any two looks at the clock, as if each write to disk hung.
+        // The lease held when the request came in, and is over by the time its handler could run.
+        std.sys.Clock.Test.set_step(std.time.seconds(2))
+        let id = a.tell("x", .State)
+        std.sys.Clock.Test.set_step(std.time.seconds(0))
+        let answer = answer_to(mut a, id)
+        assert answer.status == 503 && answer.body.contains("lost the actor")
+        assert look(mut a, "x")?.balance == 5
+    }
+}
+
+test "a request takes effect once, and a refused one leaves nothing behind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = Engine.open("a", "/store", "/a", LEASE_MS)?
+        defer Engine.close(move a)
+        assert change(mut a, "x", "r1", .Withdraw { amount: 1 }).status == 400
+        assert change(mut a, "x", "r1", .Deposit { amount: 40 }).body.contains("\"balance\":40")
+        assert change(mut a, "x", "r1", .Deposit { amount: 40 }).body.contains("\"balance\":40")
+        // The same id for something else is a mistake of the client's, not a repeat.
+        assert change(mut a, "x", "r1", .Deposit { amount: 41 }).status == 400
+        assert change(mut a, "x", "r2", .Withdraw { amount: 41 }).status == 400
+        assert change(mut a, "x", "r2", .Withdraw { amount: 40 }).body.contains("\"balance\":0")
+        let s = look(mut a, "x")?
+        assert s.balance == 0 && s.applied == 2 && s.txid == 2
+
+        assert ask(mut a, "x", .KvGet { key: "k" }).status == 404
+        assert change(mut a, "x", "k1", .KvSet { key: "k", value: "é \"1\"\n" }).status == 200
+        assert std.json.decode<Value>(ask(mut a, "x", .KvGet { key: "k" }).body)?.value == "é \"1\"\n"
+        assert change(mut a, "x", "k2", .KvDel { key: "k" }).status == 200
+        assert ask(mut a, "x", .KvGet { key: "k" }).status == 404
+        // Another actor has rows of its own.
+        assert look(mut a, "y")?.txid == 0
+    }
+}
+
+test "no amount overflows a balance, not even one that is still scheduled" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = Engine.open("a", "/store", "/a", LEASE_MS)?
+        defer Engine.close(move a)
+        assert change(mut a, "x", "r1", .Schedule { amount: std.u64.MAX - 10, delay_ms: 100 }).status == 200
+        assert change(mut a, "x", "r2", .Deposit { amount: 11 }).status == 400
+        assert change(mut a, "x", "r3", .Schedule { amount: 11, delay_ms: std.u64.MAX }).status == 400
+        assert change(mut a, "x", "r4", .Deposit { amount: 10 }).status == 200
+        pass(mut a, 1_000)
+        assert look(mut a, "x")?.balance == std.u64.MAX
+        assert change(mut a, "x", "r5", .Withdraw { amount: std.u64.MAX }).status == 200
+        assert change(mut a, "x", "r6", .Schedule { amount: 1, delay_ms: std.u64.MAX }).status == 200
+        assert look(mut a, "x")?.pending_timers == 1
+    }
+}
+
+test "an unloaded actor is free at once, and its timer brings it back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = Engine.open("a", "/store", "/a", LEASE_MS)?
+        defer Engine.close(move a)
+        let b = Engine.open("b", "/store", "/b", LEASE_MS)?
+        defer Engine.close(move b)
+        let id = a.unload("x")
+        assert answer_to(mut a, id).body.contains("\"unloaded\":false")
+        assert change(mut a, "x", "r1", .Schedule { amount: 5, delay_ms: 3_000 }).status == 200
+        id = a.unload("x")
+        assert answer_to(mut a, id).body.contains("\"unloaded\":true")
+        assert a.health().actors == 0
+        // No lease to wait out.
+        assert look(mut b, "x")?.epoch == 2
+        id = b.unload("x")
+        assert answer_to(mut b, id).status == 200
+        // The credit is due in the next minute at the latest, and `a` scans for it.
+        pass(mut a, 65_000)
+        let s = look(mut a, "x")?
+        assert s.balance == 5 && s.pending_timers == 0 && s.epoch >= 3
+    }
+}
+
+test "a full node gives the place of the actor asked least recently to a new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        // A lease of 120 ms can be renewed for two actors.
+        let a = Engine.open("a", "/store", "/a", 120)?
+        defer Engine.close(move a)
+        for name in ["x", "y", "x", "z"] {
+            assert ask(mut a, name, .State).status == 200
+            pass(mut a, TICK_MS)
+        }
+        assert a.health().actors == 2
+        // `y` left for `z`, so only `y` has a new epoch.
+        assert look(mut a, "x")?.epoch == 1
+        assert look(mut a, "y")?.epoch == 2
+    }
+}
+
+test "an actor whose stored history is damaged is refused, and others go on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_clock()
+        let a = Engine.open("a", "/store", "/a", LEASE_MS)?
+        defer Engine.close(move a)
+        assert change(mut a, "x", "r1", .Deposit { amount: 5 }).status == 200
+        let id = a.unload("x")
+        assert answer_to(mut a, id).status == 200
+        std.sys.Fs.write_atomic("/store/actors/x/e1/1-1.ltx", bytes("1\nnot a change file"))?
+        assert ask(mut a, "x", .State).status == 503
+        assert !a.take_troubles().is_empty()
+        assert change(mut a, "y", "r1", .Deposit { amount: 5 }).status == 200
+    }
+}
+
+test "a node keeps its number, and every start has a boot of its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let bucket = FsBucket.open("/store")?
+        assert register(bucket, "a")?.0 == ownership.NodeId { node: 0, boot: 1 }
+        assert register(bucket, "b")?.0 == ownership.NodeId { node: 1, boot: 1 }
+        assert register(bucket, "a")? == (ownership.NodeId { node: 0, boot: 2 }, ["a", "b"])
+        // A node that cannot start is refused before it counts.
+        let e = Engine.open("c", "/store", "/c", 3) catch {
+            StartError.LeaseTooShort => {
+                assert register(bucket, "c")?.0 == ownership.NodeId { node: 2, boot: 1 }
+                return
+            },
+            StartError.BadRegistry => { std.test.fail_msg("the registry does not read back"); return },
+            std.sys.IoError { .. } => { std.test.fail_msg("the store failed"); return },
+        }
+        Engine.close(move e)
+        std.test.fail_msg("it started")
+    }
+}
+
+test "only an actor's own files count as its older epochs" {
+    assert db_name("Acct/1", 7) == "%41cct%2f1-e7.db"
+    assert epoch_of_file("a", "a-e12.db") == .Some(12) && epoch_of_file("a", "a-e12.db-journal") == .Some(12)
+    for other in ["a-e1-e2.db", "a-e01.db", "a-e1.db.bak", "a-e.db", "b-e1.db", "a-e1"] { assert epoch_of_file("a", other) == .None }
+    assert epoch_of_file("a-e1", "a-e1-e2.db") == .Some(2)
+    assert actor_id("a b/ü").is_some() && actor_id("").is_none() && actor_id("x".repeat(300)).is_none()
+}
+
+// ---- HTTP ----
+
+priv fn stays(text: str) -> bool { parse_request(bytes(text)) is .Whole { request, .. } && request.keep_alive }
+
+priv fn turned_away(text: str) -> u64 { if parse_request(bytes(text)) is .Bad { answer } { answer.status } else { 0 } }
+
+test "a request is read once all of it is there, and what follows is left alone" {
+    let text = "POST /actors/a/deposit?x=1 HTTP/1.1\r\nHost: h\r\ncontent-LENGTH:  4 \r\n\r\n{\"a\""
+    let sent = bytes(text)
+    for n in 0..sent.len() { assert parse_request(sent.slice(0, n)) == .Partial }
+    let want = Request { method: "POST", path: "/actors/a/deposit", body: bytes("{\"a\""), keep_alive: true }
+    assert parse_request(sent) == .Whole { request: want.clone(), used: sent.len() }
+    assert parse_request(bytes("${text}GET / HTTP/1.1\r\n\r\n")) == .Whole { request: want, used: sent.len() }
+
+    assert !stays("GET / HTTP/1.1\r\nConnection: Close\r\n\r\n") && stays("GET / HTTP/1.1\r\n\r\n")
+    assert !stays("GET / HTTP/1.0\r\n\r\n")
+    assert stays("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+}
+
+test "a request that two readers could read differently is refused" {
+    assert turned_away("GET /\r\n\r\n") == 400
+    assert turned_away("GET  / HTTP/1.1\r\n\r\n") == 400
+    assert turned_away("GET http://h/ HTTP/1.1\r\n\r\n") == 400
+    assert turned_away("GET / HTTP/2.0\r\n\r\n") == 505
+    assert turned_away("GET / HTTP/1.1\r\nno colon\r\n\r\n") == 400
+    assert turned_away("GET / HTTP/1.1\r\nContent-Length : 3\r\n\r\n") == 400
+    for length in ["", "-1", "+1", "1 1", "0x1", "1, 1"] { assert turned_away("POST / HTTP/1.1\r\nContent-Length: $length\r\n\r\n") == 400 }
+    assert turned_away("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n") == 400
+    assert turned_away("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 501
+    assert turned_away("POST / HTTP/1.1\r\nContent-Length: ${BODY_MAX + 1}\r\n\r\n") == 413
+    assert turned_away("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n") == 413
+    assert turned_away("x".repeat(HEAD_MAX + 1)) == 431
+    assert parse_request([71, 69, 84, 32, 47, 255, 13, 10, 13, 10]) is .Bad { .. }
+}
+
+priv fn meaning(method: str, path: str, body: str) -> Result<Call, u64> {
+    match route(Request { method: method.clone(), path: path.clone(), body: bytes(body), keep_alive: true }) {
+        .Ok(call) => .Ok(call),
+        .Err(answer) => .Err(answer.status),
+    }
+}
+
+priv fn asks(command: Command) -> Result<Call, u64> { .Ok(.Tell { actor: "a", command: command.clone() }) }
+
+test "each path means one thing" {
+    assert meaning("GET", "/health", "") == .Ok(.Health)
+    assert meaning("GET", "/actors/a", "") == asks(.State)
+    assert meaning("GET", "/actors/a%2Fb%20c", "") == .Ok(.Tell { actor: "a/b c", command: .State })
+    assert meaning("GET", "/actors/a/kv/x%2Fy", "") == asks(.KvGet { key: "x/y" })
+    assert meaning("POST", "/actors/a/deposit", "{\"amount\":100,\"req_id\":\"r1\"}") == asks(.Apply { req_id: "r1", change: .Deposit { amount: 100 } })
+    assert meaning("POST", "/actors/a/withdraw", "{\"req_id\":\"r2\",\"amount\":40}") == asks(.Apply { req_id: "r2", change: .Withdraw { amount: 40 } })
+    assert meaning("POST", "/actors/a/schedule", "{\"amount\":25,\"delay_ms\":1500,\"req_id\":\"r3\"}") == asks(.Apply { req_id: "r3", change: .Schedule { amount: 25, delay_ms: 1_500 } })
+    assert meaning("POST", "/actors/a/kv", "{\"key\":\"status\",\"value\":\"live\",\"req_id\":\"r4\"}") == asks(.Apply { req_id: "r4", change: .KvSet { key: "status", value: "live" } })
+    assert meaning("POST", "/actors/a/kv_del", "{\"key\":\"status\",\"req_id\":\"r5\"}") == asks(.Apply { req_id: "r5", change: .KvDel { key: "status" } })
+    assert meaning("POST", "/actors/a/unload", "") == .Ok(.Unload { actor: "a" })
+
+    for body in ["", "{", "[]", "{\"amount\":-5,\"req_id\":\"r\"}", "{\"amount\":0,\"req_id\":\"r\"}", "{\"amount\":1.5,\"req_id\":\"r\"}", "{\"amount\":\"5\",\"req_id\":\"r\"}", "{\"amount\":18446744073709551616,\"req_id\":\"r\"}", "{\"amount\":5}", "{\"amount\":5,\"req_id\":\"\"}", "{\"amount\":5,\"req_id\":\"r\"} x"] {
+        assert meaning("POST", "/actors/a/deposit", body) == .Err(400)
+    }
+    assert meaning("POST", "/actors/a/kv", "{\"key\":\"\",\"value\":\"\",\"req_id\":\"r\"}") == .Err(400)
+    assert meaning("GET", "/actors/%zz", "") == .Err(400) && meaning("GET", "/actors/", "") == .Err(400)
+    for path in ["/", "/actors", "/health/x", "/actors/a/steal", "/actors/a/deposit/x"] { assert meaning("GET", path, "") == .Err(404) }
+    assert meaning("POST", "/health", "") == .Err(405) && meaning("GET", "/actors/a/deposit", "") == .Err(405) && meaning("DELETE", "/actors/a", "") == .Err(405)
+}
+
+test "serve's flags" {
+    let given: Vec<str> = ["--node", "n1", "--port", "17001", "--store", "/s", "--data", "/d"]
+    let want = Serve { node: "n1", port: 17_001, store: "/s", data: "/d", lease_ms: 2_000 }
+    assert read_flags(given)? == want
+    given.push("--lease-ms")
+    assert (try read_flags(given)).is_err()
+    given.push("1500")
+    assert read_flags(given)? == Serve { lease_ms: 1_500, ..want }
+    for wrong in [["--port", "x"], ["--port", "65536"], ["--lease-ms", "-1"], ["--nod", "n"], ["--node", ""]] {
+        let args: Vec<str> = given.clone()
+        for word in wrong { args.push(word.clone()) }
+        assert (try read_flags(args)).is_err()
+    }
+    assert (try read_flags([])).is_err()
+}
+
+/// Run the server until the client has this many bytes more, or for five seconds.
+priv fn hear(mut s: Server, client: std.os.Fd, want: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < until {
+        s.turn(1)?
+        let n = std.sys.Net.recv_upto(client, mut got, 65_536) catch { e => { if would_block(e) { continue } else { fail e } } }
+        if n == 0 || (got.to_str() ?? "").contains(want) { break }
+    }
+    got.to_str() ?? ""
+}
+
+priv fn send_text(client: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.of_str(text)
+    let b = std.bytes.Bytes.from_vec(move out)
+    let _ = std.sys.Net.send_from(client, b, 0)?
+}
+
+/// Send part of a request and hang up.
+priv fn break_off(address: std.sys.SocketAddr) needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    send_text(client, "POST /actors/x/deposit HTTP/1.1\r\nContent-Le")?
+}
+
+test "a client on a real socket is answered in order, and the server lives on when it breaks off" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("node-server")?
+        defer std.r#test.TempDir.close(move dir)?
+        let engine = Engine.open("a", dir.join("store")?, dir.join("a")?, 2_000)?
+        let server = Server.open(move engine, 0)?
+        defer Server.close(move server)
+        let address = std.sys.SocketAddr.localhost(server.port()?)
+        let client = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+
+        // Three requests in one write, cut in the middle of the last.
+        let deposit = "POST /actors/x/deposit HTTP/1.1\r\nContent-Length: 28\r\n\r\n{\"amount\":100,\"req_id\":\"r1\"}"
+        send_text(client, "GET /health HTTP/1.1\r\n\r\n${deposit}GET /actors/x HT")?
+        let first = hear(mut server, client, "\"duplicate\":false}\n")?
+        let parts = first.split("HTTP/1.1 200 OK\r\n")
+        assert parts.len() == 3 && parts[1].contains("\"node\":\"a\"") && parts[2].contains("\"balance\":100")
+        send_text(client, "TP/1.1\r\nConnection: close\r\n\r\n")?
+        let second = hear(mut server, client, "nothing it says, so this waits until it hangs up")?
+        assert second.contains("Connection: close\r\n") && second.contains("\"txid\":1,\"balance\":100")
+
+        // One leaves in the middle of a request, and one sends nonsense.
+        break_off(address)?
+        let lost = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move lost)
+        std.sys.Net.set_nonblocking(lost, true)?
+        send_text(lost, "hello\r\n\r\n")?
+        assert hear(mut server, lost, "}\n")?.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        let last = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move last)
+        std.sys.Net.set_nonblocking(last, true)?
+        send_text(last, "GET /actors/x HTTP/1.1\r\n\r\n")?
+        assert hear(mut server, last, "}\n")?.contains("\"balance\":100")
+        assert server.conns.len_linear() == 1
+    }
+}

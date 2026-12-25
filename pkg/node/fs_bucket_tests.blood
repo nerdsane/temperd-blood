@@ -1,0 +1,173 @@
+/// The store on one node, and shared: by two handles on a real disk, and by many threads that all want
+/// the same key. `scripts/demo_failover.sh` shares it between processes.
+namespace node
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn body(b: FsBucket, key: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(found) = b.get(key)? else { return .None }
+    .Some(found.body.to_str() ?? "not text")
+}
+
+test "an object is created once, and replaced only by a writer that knows it" {
+    provide { std.sys.MemFs } {
+        let b = FsBucket.open("/store")?
+        assert b.get("leases/a")? == .None
+        assert b.put_if_match("leases/a", "1-00", bytes("x"))? == .Missing
+        let .Some(first) = b.put_if_absent("leases/a", bytes("one"))? else { std.test.fail_msg("not stored"); return }
+        assert b.get("leases/a")? == .Some(Object { etag: first.clone(), body: bytes("one") })
+        assert b.put_if_absent("leases/a", bytes("two"))? == .None
+        assert body(b, "leases/a")? == .Some("one")
+
+        let .Stored { etag: second } = b.put_if_match("leases/a", first, bytes("two"))? else { std.test.fail_msg("not replaced"); return }
+        assert second != first
+        // The writer that lost still has the old etag.
+        assert b.put_if_match("leases/a", first, bytes("three"))? == .Changed
+        assert b.get("leases/a")? == .Some(Object { etag: second.clone(), body: bytes("two") })
+        // The same bytes again are another write.
+        let .Stored { etag: third } = b.put_if_match("leases/a", second, bytes("two"))? else { std.test.fail_msg("not replaced"); return }
+        assert third != second && b.put_if_match("leases/a", second, bytes("two"))? == .Changed
+    }
+}
+
+test "bytes come back as they went in" {
+    provide { std.sys.MemFs } {
+        let b = FsBucket.open("/store")?
+        for raw in [bytes(""), bytes("\n"), bytes("7\n8\n"), [0, 255, 10, 13]] {
+            b.delete("k")?
+            assert b.put_if_absent("k", raw)?.is_some()
+            let .Some(found) = b.get("k")? else { std.test.fail_msg("gone"); return }
+            assert found.body == raw
+        }
+    }
+}
+
+test "a deleted object is gone, and one made in its place is not the old one" {
+    provide { std.sys.MemFs } {
+        let b = FsBucket.open("/store")?
+        b.delete("wake/m/a/1-1")?
+        let .Some(old) = b.put_if_absent("wake/m/a/1-1", bytes("x"))? else { std.test.fail_msg("not stored"); return }
+        assert b.put_if_absent("wake/m/b/1-1", bytes(""))?.is_some()
+        b.delete("wake/m/a/1-1")?
+        assert b.get("wake/m/a/1-1")? == .None
+        // Its folder went with it, and the one that still holds something stayed.
+        assert !std.sys.Fs.exists("/store/wake/m/a")?
+        assert b.list("wake/", .None, 10)? == Page { keys: ["wake/m/b/1-1"], more: false }
+        assert b.put_if_absent("wake/m/a/1-1", bytes("y"))?.is_some()
+        assert b.put_if_match("wake/m/a/1-1", old, bytes("z"))? == .Changed
+        b.delete("wake/m/a/1-1")?
+        b.delete("wake/m/b/1-1")?
+        assert !std.sys.Fs.exists("/store/wake")? && std.sys.Fs.exists("/store")?
+    }
+}
+
+test "a listing is in key order, page by page, whatever the folders are" {
+    provide { std.sys.MemFs } {
+        let b = FsBucket.open("/store")?
+        // `-` sorts before `/`, so the order of whole keys is not the order of a walk through folders.
+        let keys: Vec<str> = ["a/b/1", "a-c", "a/b/2", "a/B/1", "a/b.d", "b/1", "a/é"]
+        for key in keys { assert b.put_if_absent(key, [])?.is_some() }
+        keys.sort()
+        assert b.list("", .None, 100)? == Page { keys: keys.clone(), more: false }
+        let paged: Vec<str> = []
+        let after: Option<str> = .None
+        loop {
+            let page = b.list("", after, 2)?
+            assert page.keys.len() <= 2
+            for key in page.keys { paged.push(key.clone()); after = .Some(key.clone()) }
+            if !page.more { break }
+        }
+        assert paged == keys
+        assert b.list("a/b", .None, 100)?.keys == ["a/b.d", "a/b/1", "a/b/2"]
+        assert b.list("a/b/", .None, 100)?.keys == ["a/b/1", "a/b/2"]
+        assert b.list("a/b/", .Some("a/b/1"), 100)?.keys == ["a/b/2"]
+        assert b.list("a/b/2", .None, 100)?.keys == ["a/b/2"]
+        assert b.list("none/", .None, 100)? == Page { keys: [], more: false }
+    }
+}
+
+test "every key has a file name of its own, and none leaves the store" {
+    for name in ["acct-1", "Acct-1", "..", ".", ".locks", "a/b", "a%2fb", "%", "", "a b", "é", "x\n"] {
+        let file = file_name(name)
+        assert segment_of(file) == .Some(name.clone())
+        assert !file.contains("/") && !file.starts_with(".") && !file.is_empty()
+        // A Mac's disk does not tell these from capitals.
+        for i in 0..file.len() { assert !(file.byte(i) >= 'A' && file.byte(i) <= 'Z') }
+    }
+    assert file_name("acct-1") == "acct-1" && file_name("Acct-1") == "%41cct-1"
+    // Spellings `file_name` never writes are not ours.
+    assert segment_of("%2F") == .None && segment_of("%61") == .None && segment_of("a%2") == .None && segment_of(".tmp") == .None
+    assert key_fits("actors/${"a".repeat(255)}/e1") && !key_fits("actors/${"a".repeat(256)}/e1") && !key_fits("A".repeat(86))
+}
+
+test "a damaged file is an error and not a missing object" {
+    provide { std.sys.MemFs } {
+        let b = FsBucket.open("/store")?
+        assert b.put_if_absent("k", bytes("v"))?.is_some()
+        std.sys.Fs.write_atomic("/store/k", bytes("no count"))?
+        assert (try b.get("k")).is_err()
+        assert (try b.put_if_match("k", "1-00", [])).is_err()
+        assert b.put_if_absent("k", [])? == .None
+    }
+}
+
+test "what one handle stores on a real disk, another finds after both are reopened" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fs-bucket")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.join("store")?
+        let one = FsBucket.open(root)?
+        let two = FsBucket.open(root)?
+        let .Some(etag) = one.put_if_absent("leases/Acct", bytes("one"))? else { std.test.fail_msg("not stored"); return }
+        assert two.put_if_absent("leases/Acct", bytes("two"))? == .None
+        assert two.put_if_absent("leases/acct", bytes("another actor"))?.is_some()
+        let .Stored { etag: next } = two.put_if_match("leases/Acct", etag, bytes("two"))? else { std.test.fail_msg("not replaced"); return }
+        assert one.put_if_match("leases/Acct", etag, bytes("three"))? == .Changed
+        // A writer killed in the middle leaves only a scratch file. Nobody sees it, and the next write
+        // under that lock uses it.
+        std.sys.write_text("$root/.scratch/${lock_of("leases/Acct")}", "half a wri")?
+        let again = FsBucket.open(root)?
+        assert again.get("leases/Acct")? == .Some(Object { etag: next.clone(), body: bytes("two") })
+        assert again.list("leases/", .None, 10)?.keys == ["leases/Acct", "leases/acct"]
+        assert again.put_if_match("leases/Acct", next, bytes("four"))? is .Stored { .. }
+        assert body(again, "leases/Acct")? == .Some("four")
+    }
+}
+
+priv const WRITERS: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+
+/// Whether this writer is the one that created the object.
+priv fn create(root: str, key: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    FsBucket.open(root)?.put_if_absent(key, bytes(text))?.is_some()
+}
+
+/// Add one to the number under `n`, `times` times, starting over whenever another writer was first.
+priv fn count_up(root: str, times: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = FsBucket.open(root)?
+    let won: u64 = 0
+    while won < times {
+        let .Some(old) = b.get("n")? else { return won }
+        let n = std.num.parse_u64(old.body.to_str() ?? "") ?? 0
+        if b.put_if_match("n", old.etag, bytes("${n + 1}"))? is .Stored { .. } { won += 1 }
+    }
+    won
+}
+
+test "of many writers at once, one creates the object, and no replacement is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fs-bucket-race")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.join("store")?
+        for round in 0..8 {
+            let won = std.tasks.par_map_dynamic(WRITERS, 1) { i => create(root, "made/$round", "$i") ?? false }
+            assert won.filter({ w => w }).len() == 1
+            let .Some(winner) = won.find_index({ w => w }) else { return }
+            assert body(FsBucket.open(root)?, "made/$round")? == .Some("$winner")
+        }
+        let b = FsBucket.open(root)?
+        assert b.put_if_absent("n", bytes("0"))?.is_some()
+        let wins = std.tasks.par_map_dynamic(WRITERS, 1) { _ => count_up(root, 10) ?? 0 }
+        assert wins == [10, 10, 10, 10, 10, 10, 10, 10]
+        assert body(b, "n")? == .Some("80")
+    }
+}

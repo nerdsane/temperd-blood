@@ -1,0 +1,303 @@
+/// What an actor is and what its handler does: a small key-value store, and a ledger whose credits a
+/// durable timer can make.
+///
+/// A handler reads the actor's SQLite rows and returns what it would write. Nothing is written until
+/// the commit, which is one SQLite transaction. An actor's rows:
+///
+///     ledger          the balance, the counts, and every timer that has not fired, as JSON
+///     kv/<key>        a value a client stored
+///     req/<req_id>    a request that took effect, so the same request again changes nothing
+namespace node
+
+/// A change a client asks for, once, under a `req_id` of its own.
+@derive(Eq, Show, std.Json)
+pub enum Change {
+    Deposit { amount: u64 },
+    /// Refused if it would take the balance below zero.
+    Withdraw { amount: u64 },
+    /// A credit that a durable timer makes, `delay_ms` from now.
+    Schedule { amount: u64, delay_ms: u64 },
+    KvSet { key: str, value: str },
+    KvDel { key: str },
+}
+
+/// One message to an actor.
+@derive(Eq, Show, std.Json)
+pub enum Command {
+    State,
+    KvGet { key: str },
+    Apply { req_id: str, change: Change },
+}
+
+/// An answer to a client: an HTTP status and a JSON body.
+@derive(Eq, Show, std.Json)
+pub struct Answer { pub status: u64, @std.Json(raw) pub body: str }
+
+@derive(std.Json)
+priv struct Problem { ok: bool = false, retryable: bool, reason: str }
+
+/// The request was understood and cannot be done. Asking again will not help.
+pub fn Answer.refuse(status: u64, reason: str) -> Answer {
+    Answer { status, body: std.json.encode(Problem { retryable: false, reason: reason.clone() }) }
+}
+
+/// Not now, or not here. Asking again is safe, because a request takes effect once.
+pub fn Answer.retry(reason: str) -> Answer {
+    Answer { status: 503, body: std.json.encode(Problem { retryable: true, reason: reason.clone() }) }
+}
+
+/// What a change left. `duplicate` says it had taken effect before, and this is how things are now.
+@derive(std.Json)
+priv struct Receipt {
+    ok: bool = true,
+    actor: str,
+    node: str,
+    epoch: u64,
+    txid: u64,
+    balance: u64,
+    pending_timers: u64,
+    duplicate: bool,
+}
+
+@derive(std.Json)
+priv struct State {
+    ok: bool = true,
+    actor: str,
+    node: str,
+    epoch: u64,
+    txid: u64,
+    balance: u64,
+    kv: Map<str, str>,
+    pending_timers: u64,
+    timers: Vec<PendingCredit>,
+    /// Requests that took effect, and scheduled credits that were paid.
+    applied: u64,
+    timers_fired: u64,
+}
+
+@derive(std.Json)
+priv struct PendingCredit { req_id: str, amount: u64, due_ms: u64 }
+
+@derive(std.Json)
+priv struct Value { ok: bool = true, key: str, value: str }
+
+// ---- The ledger row ----
+
+@derive(std.Json)
+priv struct SavedCredit { req_id: str, amount: u64, due_ms: u64, attempt: u64, retries: u64 }
+
+@derive(std.Json)
+priv struct SavedLedger {
+    balance: u64,
+    applied: u64,
+    fired: u64,
+    /// The key of the actor's current wake entry.
+    entry: Option<str>,
+    credits: Vec<SavedCredit>,
+}
+
+/// The timer core changes `table`. A credit's timer has the `req_id` that scheduled it as its name,
+/// and `amounts` says how much it pays.
+@derive(Eq, Show)
+pub struct Ledger {
+    balance: u64 = 0,
+    applied: u64 = 0,
+    fired: u64 = 0,
+    table: execution.TimerTable = execution.TimerTable.new(),
+    amounts: Map<str, u64> = Map.new(),
+}
+
+/// Firings that may fail before a credit is dropped. At two minutes apart that takes 16,000 years.
+priv const CREDIT_RETRIES: u64 = 4_294_967_295
+
+pub fn Ledger.encode(l: Ledger) -> Vec<u8> {
+    let credits = [SavedCredit { req_id: r.name.clone(), amount: l.amount(r.name), due_ms: r.due_ms, attempt: r.attempt, retries: r.retries } for r in l.table.rows]
+    std.bytes.of_str(std.json.encode(SavedLedger { balance: l.balance, applied: l.applied, fired: l.fired, entry: l.table.current.clone(), credits }))
+}
+
+pub fn Ledger.decode(bytes: Vec<u8>) -> Ledger fails { BadActor } {
+    let saved: SavedLedger = std.json.decode_bytes(bytes) catch { std.json.Bad { .. } => fail BadActor { row: "ledger" } }
+    let l = Ledger { balance: saved.balance, applied: saved.applied, fired: saved.fired }
+    l.table.current = saved.entry.clone()
+    for c in saved.credits {
+        l.table.rows.push(execution.TimerRow { name: c.req_id.clone(), due_ms: c.due_ms, attempt: c.attempt, retries: c.retries })
+        l.amounts.insert(c.req_id.clone(), c.amount)
+    }
+    l
+}
+
+priv fn Ledger.amount(l: Ledger, req_id: str) -> u64 { l.amounts.lookup(req_id) ?? 0 }
+
+/// What the ledger can still take in, with every scheduled credit already counted. Keeping within it
+/// means a timer never finds a balance it would overflow.
+priv fn Ledger.room(l: Ledger) -> u64 {
+    let room = std.u64.MAX - l.balance
+    for r in l.table.rows { room -= l.amount(r.name) }
+    room
+}
+
+/// The ledger as this database holds it. A new actor has an empty one.
+pub fn load_ledger(mut db: storage.ActorDb) -> Ledger needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let .Some(bytes) = db.get("ledger")? else { return Ledger {} }
+    Ledger.decode(bytes)?
+}
+
+/// A row does not read back as what this file writes there.
+@derive(Eq, Show)
+pub struct BadActor { row: str }
+
+// ---- The handler ----
+
+/// A finished handler's open transaction. A rollback drops it.
+pub struct OpenRun {
+    work: u64,
+    writes: Vec<storage.Mutation> = [],
+    /// The ledger as the run leaves it, if the run changed it.
+    ledger: Option<Ledger> = .None,
+    result: execution.RunResult,
+}
+
+/// The rows a commit writes: the handler's, and the ledger with the timer core's edit in it.
+pub fn OpenRun.into_batch(move run: OpenRun, edit: execution.EntryEdit) -> Vec<storage.Mutation> {
+    let OpenRun { writes, ledger, .. } = move run
+    if move ledger is .Some(l) {
+        l.table.apply(edit)
+        writes.push(.Put { key: "ledger", val: l.encode() })
+    }
+    writes
+}
+
+/// Run one handler against the actor's committed rows. `node` is this node's name.
+pub fn handle(mut db: storage.ActorDb, node: str, now_ms: u64, work: u64, run: execution.Run) -> OpenRun needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let ledger = load_ledger(mut db)?
+    match run {
+        .Message { message } => {
+            let command: Command = std.json.decode_bytes(message.body) catch { std.json.Bad { .. } => fail BadActor { row: "message" } }
+            match command {
+                .State => done(work, state(mut db, node, ledger)?),
+                .KvGet { key } => done(work, value(mut db, key)?),
+                .Apply { req_id, change } => apply(mut db, node, now_ms, work, ledger, req_id, change)?,
+            }
+        },
+        .Timer => {
+            let .Some(row) = ledger.table.due(now_ms) else { return nothing_due(work, ledger) }
+            let _ = ledger.table.cancel(row.name)
+            ledger.balance += ledger.amounts.remove(row.name) ?? 0
+            ledger.fired += 1
+            changed(work, [], ledger, [], .Some(row.name.clone()))
+        },
+        .Retry { timer } => {
+            let _ = ledger.table.failed(timer, now_ms)
+            changed(work, [], ledger, [], .None)
+        },
+        .Reconcile => if execution.needs_reconcile(ledger.table.change(), now_ms) {
+            changed(work, [], ledger, [], .None)
+        } else {
+            nothing_due(work, ledger)
+        },
+        // An entry the ledger does not name can go once this run is past the reply gate.
+        .Cleanup { entry } => if ledger.table.current == .Some(entry.clone()) {
+            nothing_due(work, ledger)
+        } else {
+            OpenRun { work, result: .Ok { reply: [], sends: [], timers: .None, timer: .None } }
+        },
+    }
+}
+
+/// Carry out a client's change, or say why not. A refusal leaves no trace, so its `req_id` is free.
+priv fn apply(mut db: storage.ActorDb, node: str, now_ms: u64, work: u64, ledger: Ledger, req_id: str, change: Change) -> OpenRun needs { std.sys.Fs } fails { storage.DbError } {
+    let record = std.bytes.of_str(std.json.encode(change))
+    let l: Ledger = ledger.clone()
+    if db.get("req/$req_id")? is .Some(before) {
+        if before != record { return done(work, Answer.refuse(400, "req_id $req_id was already used for a different request")) }
+        return done(work, receipt(db, node, db.txid(), l, true))
+    }
+    let writes: Vec<storage.Mutation> = [.Put { key: "req/$req_id", val: record }]
+    match change {
+        .Deposit { amount } => {
+            if amount > l.room() { return done(work, Answer.refuse(400, "the balance cannot hold that much")) }
+            l.balance += amount
+        },
+        .Withdraw { amount } => {
+            if amount > l.balance { return done(work, Answer.refuse(400, "insufficient funds: the balance is ${l.balance}")) }
+            l.balance -= amount
+        },
+        .Schedule { amount, delay_ms } => {
+            if amount > l.room() { return done(work, Answer.refuse(400, "the balance cannot hold that much")) }
+            l.table.set(req_id, std.u64.saturating_add(now_ms, delay_ms), CREDIT_RETRIES)
+            l.amounts.insert(req_id.clone(), amount)
+        },
+        .KvSet { key, value } => writes.push(.Put { key: "kv/$key", val: std.bytes.of_str(value) }),
+        .KvDel { key } => writes.push(.Delete { key: "kv/$key" }),
+    }
+    l.applied += 1
+    let answer = receipt(db, node, db.txid() + 1, l, false)
+    let touched_timers = change is .Schedule { .. }
+    let run = changed(work, move writes, l, answer.encode(), .None)
+    // Only a run that touched the timers has to ask the timer core about its wake entry.
+    if !touched_timers && run.result is .Ok { reply, .. } { run.result = .Ok { reply: reply.clone(), sends: [], timers: .None, timer: .None } }
+    run
+}
+
+/// A run that writes nothing. Its answer still waits until what it read is stored.
+priv fn done(work: u64, answer: Answer) -> OpenRun {
+    OpenRun { work, result: .Ok { reply: answer.encode(), sends: [], timers: .None, timer: .None } }
+}
+
+priv fn changed(work: u64, move writes: Vec<storage.Mutation>, ledger: Ledger, move reply: Vec<u8>, move timer: Option<str>) -> OpenRun {
+    let timers = ledger.table.change()
+    OpenRun { work, writes, ledger: .Some(ledger.clone()), result: .Ok { reply, sends: [], timers: .Some(timers), timer } }
+}
+
+priv fn nothing_due(work: u64, ledger: Ledger) -> OpenRun {
+    OpenRun { work, result: .NothingDue { timers: ledger.table.change() } }
+}
+
+pub fn Answer.encode(a: Answer) -> Vec<u8> { std.bytes.of_str(std.json.encode(a)) }
+
+pub fn Answer.decode(bytes: Vec<u8>) -> Answer {
+    std.json.decode_bytes<Answer>(bytes) catch { std.json.Bad { .. } => Answer.refuse(500, "the actor's answer does not read back") }
+}
+
+priv fn receipt(db: storage.ActorDb, node: str, txid: u64, l: Ledger, duplicate: bool) -> Answer {
+    let r = Receipt {
+        actor: db.actor(),
+        node: node.clone(),
+        epoch: db.epoch(),
+        txid,
+        balance: l.balance,
+        pending_timers: l.table.rows.len(),
+        duplicate,
+    }
+    Answer { status: 200, body: std.json.encode(r) }
+}
+
+priv fn state(mut db: storage.ActorDb, node: str, l: Ledger) -> Answer needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let kv: Map<str, str> = Map.new()
+    for row in db.rows()? {
+        if !row.key.starts_with("kv/") { continue }
+        kv.insert(row.key[3..row.key.len()].clone(), text(row.key, row.val)?)
+    }
+    let s = State {
+        actor: db.actor(),
+        node: node.clone(),
+        epoch: db.epoch(),
+        txid: db.txid(),
+        balance: l.balance,
+        kv,
+        pending_timers: l.table.rows.len(),
+        timers: [PendingCredit { req_id: r.name.clone(), amount: l.amount(r.name), due_ms: r.due_ms } for r in l.table.rows],
+        applied: l.applied,
+        timers_fired: l.fired,
+    }
+    Answer { status: 200, body: std.json.encode(s) }
+}
+
+priv fn value(mut db: storage.ActorDb, key: str) -> Answer needs { std.sys.Fs } fails { storage.DbError, BadActor } {
+    let .Some(bytes) = db.get("kv/$key")? else { return Answer.refuse(404, "no such key") }
+    Answer { status: 200, body: std.json.encode(Value { key: key.clone(), value: text("kv/$key", bytes)? }) }
+}
+
+priv fn text(row: str, bytes: Vec<u8>) -> str fails { BadActor } {
+    bytes.to_str() catch { std.Malformed { .. } => fail BadActor { row: row.clone() } }
+}

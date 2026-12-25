@@ -1,0 +1,94 @@
+/// The `temperd-blood` command.
+namespace node
+
+priv const HELP: str = """
+temperd-blood: durable actors that survive kill -9
+
+  temperd-blood serve --node <name> --port <port> --store <dir> --data <dir> [--lease-ms 2000]
+      Run one node, serving HTTP on 127.0.0.1. Nodes given the same --store share their actors: when
+      one dies, another takes its actors over once their leases end. Each node needs a name and a
+      --data directory of its own, and all of them the same --lease-ms.
+
+  temperd-blood storm [seeds] [steps] [first_seed]
+      Run simulated clusters under faults and check that nothing acknowledged is lost. Default: 64 600 0
+
+  temperd-blood --help
+"""
+
+/// What `serve` was asked to do.
+@derive(Eq, Show)
+priv struct Serve { node: str = "", port: u16 = 0, store: str = "", data: str = "", lease_ms: u64 = 2_000 }
+
+@derive(Eq, Show)
+priv struct BadArgs { why: str }
+
+/// Read `serve`'s flags, each `--name value`.
+priv fn read_flags(args: Vec<str>) -> Serve fails { BadArgs } {
+    let s = Serve {}
+    let has_port = false
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if i + 1 == args.len() { fail BadArgs { why: "$flag needs a value" } }
+        let value: str = args[i + 1].clone()
+        let number = (try std.num.parse_u64(value)).ok()
+        match flag {
+            "--node" => { s.node = value },
+            "--store" => { s.store = value },
+            "--data" => { s.data = value },
+            "--port" => {
+                if (number ?? 65_536) > 65_535 { fail BadArgs { why: "--port should be a number up to 65535" } }
+                s.port = (number ?? 0).to_u16()
+                has_port = true
+            },
+            "--lease-ms" => {
+                let .Some(n) = number else { fail BadArgs { why: "--lease-ms should be a number" } }
+                s.lease_ms = n
+            },
+            _ => fail BadArgs { why: "serve has no $flag" },
+        }
+        i += 2
+    }
+    if s.node.is_empty() || s.store.is_empty() || s.data.is_empty() || !has_port { fail BadArgs { why: "serve needs --node, --port, --store and --data" } }
+    s
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("temperd-blood: $why")
+    2
+}
+
+/// Run a node until the process is killed. There is nothing to do on the way out: what was
+/// acknowledged is stored, and the next owner needs nothing from this one.
+priv fn serve(s: Serve) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let engine = Engine.open(s.node, s.store, s.data, s.lease_ms) catch {
+        StartError.LeaseTooShort => return complain("--lease-ms ${s.lease_ms} is too short to renew a lease in"),
+        StartError.BadRegistry => return complain("${s.store}/$NODES_KEY does not read back"),
+        std.sys.IoError { path, .. } => return complain("cannot use $path"),
+    }
+    let server = Server.open(move engine, s.port) catch { std.sys.IoError { .. } => return complain("cannot listen on 127.0.0.1:${s.port}") }
+    defer Server.close(move server)
+    let port = server.port() ?? s.port
+    std.sys.Stdio.eprintln("temperd-blood: node ${s.node} serves http://127.0.0.1:$port from ${s.store}")
+    loop {
+        server.turn(TICK_MS) catch { std.sys.IoError { .. } => return complain("cannot wait for the network") }
+        for trouble in server.take_troubles() { std.sys.Stdio.eprintln("temperd-blood: $trouble") }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
+    match args[0] {
+        "serve" => {
+            let s = read_flags(args.slice(1, args.len())) catch { BadArgs { why } => return complain(why) }
+            serve(s)
+        },
+        "storm" => provide { std.tasks.PoolTasks } { dst.storm(args.slice(1, args.len())) },
+        "--help" | "-h" | "help" => {
+            std.sys.Stdio.write_out("$HELP\n") ?? ()
+            0
+        },
+        _ => complain("there is no command ${args[0]}. Try --help"),
+    }
+}

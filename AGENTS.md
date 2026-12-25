@@ -40,6 +40,7 @@ Do NOT edit anything inside `/Users/openclaw/Development/temper-v2/`.
    - `pkg/execution`: pure Sans-I/O actor execution (load-on-demand, 1 handler at a time, crash-safe reply gate, idle unload) + durable `Timers` core (wake entries, minute buckets, scanner election). `caps: []`.
    - `pkg/storage`: Sans-I/O `Storage` coordinator + LTX change-frame encoder/decoder + `ActorDb` on `bsqlite` (`needs { std.sys.Fs, std.sys.Clock }`) tested under `std.sim.Disk` power-loss cut sweeps (`512 B` sector tears).
    - `pkg/dst`: Multi-node deterministic cluster simulator (`provide { std.sys.Clock.Fixed, std.sys.MemFs, ... }`) + multi-cluster parallel storm fuzzer + throughput benchmark.
+   - `pkg/node`: the server. Drives the real cores over a shared store directory, real SQLite files, the system clock and HTTP on 127.0.0.1. No protocol rule lives here.
 3. **Never touch `vendor/verify` or `vendor/bsqlite`.**
 4. **Stay strictly inside your assigned package directory** so worktree merges have zero conflicts.
 5. **Prove it works:** Every package must pass `blood check pkg/<name>/` and `blood test pkg/<name>/` with real assertions and `verify` model/property checks before finishing.

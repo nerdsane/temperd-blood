@@ -412,6 +412,20 @@ test "an actor with a handler running or a reply held does not unload" {
     assert e.next_wakeup_ms() == .Some(late + 300_000)
 }
 
+test "an idle actor unloads when asked, and a busy one does not" {
+    let e = ready()
+    assert e.unload("b") == .None
+    let _ = deliver(mut e, 1)
+    assert e.unload("a") == .None
+    let _ = e.step(0, .Returned { actor: "a", work: 2, result: .Failed { error: "no", timer: .None } })
+    let _ = e.step(0, .RolledBack { actor: "a", work: 2 })
+    assert e.held("a") == 1 && e.unload("a") == .None
+    let _ = e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current })
+    assert e.unload("a") == .Some(.Unload { actor: "a", epoch: 5, work: 4 })
+    assert e.stage("a") is .Unloading && e.unload("a") == .None
+    assert e.step(0, .Unloaded { actor: "a", work: 4 }) == [.TimersUnloaded { actor: "a", epoch: 5 }]
+}
+
 test "a message that comes during an unload loads the actor again" {
     let e = ready()
     let _ = e.step(300_000, .Tick)

@@ -446,6 +446,14 @@ pub fn Execution.step(mut e: Execution, now_ms: u64, move event: ExecEvent) -> V
     out
 }
 
+/// Unload this actor now rather than after `idle_ms`. Perform and answer the effect like any other.
+/// `.None` if it is not loaded or still has something to do.
+pub fn Execution.unload(mut e: Execution, actor: str) -> Option<ExecEffect> {
+    let i = Execution.find(e, actor)?
+    if !e.slots[i].is_idle() { return .None }
+    .Some(leave(mut e.slots[i], mut e.next_id))
+}
+
 // ---- Finding an actor ----
 
 /// Where this actor's slot is, or where it would go.
@@ -837,11 +845,14 @@ priv fn tick(mut s: Slot, config: ExecConfig, now_ms: u64, mut next_id: u64, mut
         s.active.check = .None
         start_check(mut s, mut next_id, mut out)
     }
-    if s.is_idle() && s.active.idle_since_ms + config.idle_ms <= now_ms {
-        let work = take_id(mut next_id)
-        s.state = .Unloading { work }
-        out.push(.Unload { actor: s.actor.clone(), epoch: s.active.epoch, work })
-    }
+    if s.is_idle() && s.active.idle_since_ms + config.idle_ms <= now_ms { out.push(leave(mut s, mut next_id)) }
+}
+
+/// Start to unload an idle actor.
+priv fn leave(mut s: Slot, mut next_id: u64) -> ExecEffect {
+    let work = take_id(mut next_id)
+    s.state = .Unloading { work }
+    .Unload { actor: s.actor.clone(), epoch: s.active.epoch, work }
 }
 
 priv fn Execution.lose(mut e: Execution, i: u64, mut out: Vec<ExecEffect>) {
