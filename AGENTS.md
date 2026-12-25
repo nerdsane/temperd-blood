@@ -4,13 +4,7 @@ Experimental Blood (`v0.0.20`) port of the core `temperd` durable single-owner a
 
 ## Toolchain
 
-Blood `v0.0.20` is preinstalled at `/tmp/blood-eval/blood-0.0.20/blood`. Always set:
-
-```sh
-export PATH="/tmp/blood-eval/blood-0.0.20:$PATH"
-```
-
-Read `docs/blood/SKILL.md` (and `docs/blood/{effects,ownership,testing,concurrency}.md`) BEFORE writing Blood code so you use exact `v0.0.20` syntax.
+Install Blood `v0.0.20` (`blood` on `PATH`) and read `docs/blood/SKILL.md` (and `docs/blood/{effects,ownership,testing,concurrency}.md`) BEFORE writing Blood code so you use exact `v0.0.20` syntax.
 
 Quick reference commands:
 ```sh
@@ -23,14 +17,12 @@ blood show --docs bsqlite.Database
 
 ## Reference Specification (Read-Only)
 
-The Rust `temperd` reference lives read-only at `/Users/openclaw/Development/temper-v2/vendor/temperd/`:
+The Rust `temperd` reference lives in `nerdsane/temper` under `vendor/temperd/`:
 - `docs/ownership.md` + `crates/ownership/`
 - `docs/storage.md` + `crates/storage/`
 - `docs/execution.md` + `crates/execution/`
 - `docs/timers.md` + `crates/timers/`
 - `docs/simulation.md` + `crates/dst/` + `crates/testing/`
-
-Do NOT edit anything inside `/Users/openclaw/Development/temper-v2/`.
 
 ## Architectural Invariants
 
