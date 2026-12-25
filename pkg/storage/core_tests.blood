@@ -1,0 +1,330 @@
+namespace storage
+
+// Written schedules for the coordinator, against an in-memory object store.
+
+/// One-row file for `txid`.
+priv fn change(actor: str, epoch: u64, txid: u64) -> Frame {
+    Frame { actor: actor.clone(), epoch, min_txid: txid, max_txid: txid, ops: [.Put { key: "k$txid", val: [txid.to_u8()] }] }
+}
+
+/// The rows a history leaves, sorted by key: what a database rebuilt from it must hold.
+priv fn rows_after(frames: Vec<Frame>) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for f in frames {
+        if f.is_snapshot() { rows.clear() }
+        for op in f.ops {
+            match op {
+                .Put { key, val } => {
+                    rows.retain { r => r.key != key }
+                    rows.push(Row { key: key.clone(), val: val.clone() })
+                }
+                .Delete { key } => rows.retain { r => r.key != key },
+            }
+        }
+    }
+    rows.sort_by { a, b => a.key.cmp(b.key) }
+    rows
+}
+
+/// A snapshot of `frames` under `epoch`, as `ActorDb.snapshot` would give after a recovery.
+priv fn base_of(actor: str, epoch: u64, frames: Vec<Frame>) -> Option<Frame> {
+    if frames.is_empty() { return .None }
+    let ops: Vec<Mutation> = []
+    for r in rows_after(frames) { ops.push(.Put { key: r.key.clone(), val: r.val.clone() }) }
+    .Some(Frame { actor: actor.clone(), epoch, min_txid: 1, max_txid: frames[frames.len() - 1].max_txid, ops })
+}
+
+/// Runs an event and everything that follows from it, with a store that answers at once and a
+/// database that installs at once. Returns the effects a caller would act on.
+priv fn drive(mut s: Storage, mut bucket: ObjectMap, now_ms: u64, move event: Event) -> Vec<Effect> {
+    let seen: Vec<Effect> = []
+    let queue: Vec<Event> = [move event]
+    while !queue.is_empty() {
+        let next = queue.remove(0) ?? Event.Tick
+        for e in s.step(now_ms, move next) {
+            match e {
+                .Send { id, op } => queue.push(.Completed { id: id.clone(), reply: bucket.apply(op) }),
+                .Install { actor, epoch, frames } => {
+                    queue.push(.Installed { actor: actor.clone(), epoch, base: base_of(actor, epoch, frames) })
+                    seen.push(e.clone())
+                }
+                _ => seen.push(e.clone()),
+            }
+        }
+    }
+    seen
+}
+
+priv struct Asked { priv id: RequestId, priv op: StoreOp }
+
+/// The one request in `effects`.
+priv fn only_send(effects: Vec<Effect>) -> Asked fails { NotFound } {
+    if effects.len() != 1 { fail NotFound {} }
+    match effects[0] {
+        .Send { id, op } => Asked { id: id.clone(), op: op.clone() },
+        _ => fail NotFound {},
+    }
+}
+
+/// An active actor "a" at epoch 1 with nothing committed.
+priv fn active(mut bucket: ObjectMap) -> Storage {
+    let s = Storage.new(.{})
+    let _ = drive(mut s, mut bucket, 0, .Activate { actor: "a", epoch: 1 })
+    s
+}
+
+test "keys round-trip, and any other spelling is refused" {
+    let n = Name { epoch: 7, min_txid: 1, max_txid: 13 }
+    assert object_key("account-42", n) == "actors/account-42/e7/1-13.ltx"
+    for actor in ["account-42", "a/b", "a%2Fb", "é"] {
+        assert parse_key(actor, object_key(actor, n)) == .Some(n)
+    }
+    assert object_key("a/b", n) != object_key("a%2Fb", n)
+    // An actor's folder is never inside another's.
+    assert !object_key("a/e5", n).starts_with(list_prefix("a"))
+    for key in [
+        "actors/a/owner.json", "actors/a/e7/13.ltx", "actors/a/e07/1-13.ltx", "actors/a/e7/01-13.ltx",
+        "actors/a/e7/1-13", "actors/a/e7-1/13.ltx", "actors/a/e7/1-13.ltx.ltx", "actors/ab/e7/1-13.ltx",
+        "actors/a/e7/0-3.ltx", "actors/a/e7/4-3.ltx", "actors/a/e7/1-99999999999999999999.ltx",
+    ] { assert parse_key("a", key) is .None }
+}
+
+priv fn nm(epoch: u64, min_txid: u64, max_txid: u64) -> Name { Name { epoch, min_txid, max_txid } }
+
+test "a restore starts from the newest snapshot of the newest epoch that has one" {
+    let none: Vec<Name> = []
+    assert plan_restore(none)? == none
+    // Epoch 3's owner died before its snapshot was stored.
+    assert plan_restore([nm(3, 5, 5), nm(2, 2, 2), nm(2, 1, 1), nm(1, 1, 9)])? == [nm(2, 1, 1), nm(2, 2, 2)]
+    // Files a snapshot covers are left out, in whatever order the listing gives.
+    assert plan_restore([nm(2, 4, 4), nm(2, 3, 3), nm(2, 1, 1), nm(2, 1, 3), nm(2, 2, 2)])? == [nm(2, 1, 3), nm(2, 4, 4)]
+}
+
+test "a restore stops at a gap and refuses an overlap" {
+    assert plan_restore([nm(1, 1, 1), nm(1, 2, 2), nm(1, 4, 4), nm(1, 5, 5)])? == [nm(1, 1, 1), nm(1, 2, 2)]
+    assert (try plan_restore([nm(1, 1, 1), nm(1, 2, 3), nm(1, 3, 3)])).err() == .Some(PlanError.Overlap { txid: 3 })
+    let end = std.u64.MAX
+    assert plan_restore([nm(1, 1, end)])? == [nm(1, 1, end)]
+}
+
+test "a commit is durable only once its upload has been answered" {
+    let bucket = ObjectMap.new()
+    let s = active(mut bucket)
+    let sent = only_send(s.step(1, .Committed { frame: change("a", 1, 1) }))?
+    assert s.status("a") == .Some(Status { epoch: 1, stage: .Active, local_txid: 1, durable_txid: 0, pending: 1 })
+    assert !s.is_durable("a", 1, 1) && !s.may_release("a")
+    let reply = bucket.apply(sent.op)
+    // Stored, but nobody here has heard so.
+    assert !s.is_durable("a", 1, 1)
+    assert s.step(2, .Completed { id: sent.id, reply }) == [Effect.Durable { actor: "a", epoch: 1, txid: 1 }]
+    assert s.is_durable("a", 1, 1) && s.may_release("a")
+    assert !s.is_durable("a", 1, 2) && !s.is_durable("a", 2, 1) && !s.is_durable("b", 1, 1)
+}
+
+test "files go up one at a time, in order" {
+    let bucket = ObjectMap.new()
+    let s = active(mut bucket)
+    let first = only_send(s.step(1, .Committed { frame: change("a", 1, 1) }))?
+    assert s.step(1, .Committed { frame: change("a", 1, 2) }).is_empty()
+    assert first.op is .PutAbsent { key, .. } && key == "actors/a/e1/1-1.ltx"
+    let after = s.step(2, .Completed { id: first.id, reply: bucket.apply(first.op) })
+    assert after.len() == 2 && after[0] == Effect.Durable { actor: "a", epoch: 1, txid: 1 }
+    assert after[1] is .Send { op, .. } && op is .PutAbsent { key, .. } && key == "actors/a/e1/2-2.ltx"
+    assert !s.is_durable("a", 1, 2)
+}
+
+test "a commit out of order or under another epoch is refused and changes nothing" {
+    let bucket = ObjectMap.new()
+    let s = active(mut bucket)
+    let _ = drive(mut s, mut bucket, 1, .Committed { frame: change("a", 1, 1) })
+    let before = s.clone()
+    let cases: Vec<(Frame, Refusal)> = [
+        (change("a", 1, 3), .OutOfOrder { local_txid: 1 }),
+        (change("a", 1, 1), .OutOfOrder { local_txid: 1 }),
+        (change("a", 0, 2), .StaleEpoch { current: 1 }),
+        (change("a", 2, 2), .NotActive),
+        (change("b", 1, 1), .NotActive),
+        (Frame { max_txid: 1, ..change("a", 1, 2) }, .BadFrame { error: .BadTxidRange }),
+    ]
+    for c in cases {
+        let got = s.step(2, .Committed { frame: c.0.clone() })
+        assert got == [Effect.Refused { actor: c.0.actor.clone(), epoch: c.0.epoch, reason: c.1 }]
+        assert s == before
+    }
+}
+
+test "a fenced epoch uploads nothing more, and a late answer to it counts for nothing" {
+    let bucket = ObjectMap.new()
+    let s = active(mut bucket)
+    let sent = only_send(s.step(1, .Committed { frame: change("a", 1, 1) }))?
+    let reply = bucket.apply(sent.op)
+    assert s.step(2, .Fence { actor: "a", epoch: 2 }).is_empty()
+    assert s.step(3, .Completed { id: sent.id, reply }).is_empty()
+    assert !s.is_durable("a", 1, 1)
+    assert s.step(4, .Committed { frame: change("a", 1, 2) })
+        == [Effect.Refused { actor: "a", epoch: 1, reason: .StaleEpoch { current: 2 } }]
+    assert s.step(5, .Activate { actor: "a", epoch: 1 })
+        == [Effect.Refused { actor: "a", epoch: 1, reason: .StaleEpoch { current: 2 } }]
+    assert s.next_wakeup() is .None
+    // A fence below the current epoch is old news.
+    let _ = drive(mut s, mut bucket, 6, .Activate { actor: "a", epoch: 3 })
+    let _ = s.step(7, .Fence { actor: "a", epoch: 2 })
+    assert s.status("a") is .Some(st) && st.stage is .Active && st.epoch == 3
+}
+
+test "an epoch works once" {
+    let bucket = ObjectMap.new()
+    let s = active(mut bucket)
+    let used = [Effect.Refused { actor: "a", epoch: 1, reason: .EpochUsed }]
+    assert s.step(1, .Activate { actor: "a", epoch: 1 }) == used
+    let _ = s.step(1, .Release { actor: "a", epoch: 1 })
+    assert s.step(1, .Activate { actor: "a", epoch: 1 }) == used
+}
+
+test "a new owner restores the old owner's files and starts its own folder with a snapshot" {
+    let bucket = ObjectMap.new()
+    let first = active(mut bucket)
+    for txid in 1u64..=3 { let _ = drive(mut first, mut bucket, txid, .Committed { frame: change("a", 1, txid) }) }
+    let second = Storage.new(.{})
+    let seen = drive(mut second, mut bucket, 0, .Activate { actor: "a", epoch: 2 })
+    assert seen.len() == 3
+    assert seen[0] is .Install { frames, .. } && frames == [change("a", 1, 1), change("a", 1, 2), change("a", 1, 3)]
+    assert seen[1] == Effect.Restored { actor: "a", epoch: 2, txid: 3 }
+    assert seen[2] == Effect.Durable { actor: "a", epoch: 2, txid: 3 }
+    // The replaced owner keeps writing. Its file lands in its own folder.
+    let _ = drive(mut first, mut bucket, 9, .Committed { frame: change("a", 1, 4) })
+    let _ = drive(mut second, mut bucket, 9, .Committed { frame: Frame { ops: [.Delete { key: "k1" }], ..change("a", 2, 4) } })
+    let third = Storage.new(.{})
+    let again = drive(mut third, mut bucket, 0, .Activate { actor: "a", epoch: 3 })
+    assert again[0] is .Install { frames, .. } && frames.len() == 2 && frames[0].epoch == 2
+        && rows_after(frames) == [Row { key: "k2", val: [2u8] }, Row { key: "k3", val: [3u8] }]
+}
+
+test "a lost answer is retried, found stored, and counted once" {
+    let bucket = ObjectMap.new()
+    let s = active(mut bucket)
+    let sent = only_send(s.step(1_000, .Committed { frame: change("a", 1, 1) }))?
+    let _ = bucket.apply(sent.op)
+    let due = s.next_wakeup() ?? 0
+    assert due == 6_000
+    assert s.step(due - 1, .Tick).is_empty() && s.step(due, .Tick).is_empty()
+    assert s.next_wakeup() == .Some(due + 100)
+    let retry = only_send(s.step(due + 100, .Tick))?
+    assert retry.op == sent.op && retry.id != sent.id
+    // The first answer turns up after all. The coordinator has moved on from it.
+    assert s.step(due + 101, .Completed { id: sent.id, reply: .Stored }).is_empty()
+    let look = only_send(s.step(due + 102, .Completed { id: retry.id, reply: bucket.apply(retry.op) }))?
+    assert look.op == StoreOp.Get { key: "actors/a/e1/1-1.ltx" }
+    assert s.step(due + 103, .Completed { id: look.id, reply: bucket.apply(look.op) })
+        == [Effect.Durable { actor: "a", epoch: 1, txid: 1 }]
+}
+
+test "retries wait longer each time, up to the cap" {
+    let bucket = ObjectMap.new()
+    let s = active(mut bucket)
+    let sent = only_send(s.step(0, .Committed { frame: change("a", 1, 1) }))?
+    let now: u64 = 0
+    for want in [100u64, 200, 400, 800, 1_600, 3_200, 5_000, 5_000] {
+        assert s.step(now, .Completed { id: sent.id, reply: .Failed }).is_empty()
+        assert s.next_wakeup() == .Some(now + want)
+        now += want
+        sent = only_send(s.step(now, .Tick))?
+    }
+}
+
+test "different bytes under this epoch's key end the activation" {
+    let bucket = ObjectMap.new()
+    let s = active(mut bucket)
+    let _ = bucket.apply(.PutAbsent { key: "actors/a/e1/1-1.ltx", bytes: [1u8] })
+    assert drive(mut s, mut bucket, 1, .Committed { frame: change("a", 1, 1) })
+        == [Effect.Failed { actor: "a", epoch: 1, reason: .DifferentObject { name: nm(1, 1, 1) } }]
+    assert !s.is_durable("a", 1, 1)
+}
+
+test "a restore refuses unknown, missing, damaged and misfiled objects" {
+    let key = object_key("a", nm(1, 1, 1))
+    let cases: Vec<(str, Vec<u8>, Failure)> = [
+        ("actors/a/e1/readme", [], .UnknownObject { key: "actors/a/e1/readme" }),
+        (key.clone(), [], .CorruptObject { name: nm(1, 1, 1), error: .Truncated }),
+        (key.clone(), encode_frame(change("b", 1, 1))?, .MisfiledObject { name: nm(1, 1, 1) }),
+        (key.clone(), encode_frame(change("a", 2, 1))?, .MisfiledObject { name: nm(1, 1, 1) }),
+    ]
+    for c in cases {
+        let bucket = ObjectMap.new()
+        let _ = bucket.apply(.PutAbsent { key: c.0.clone(), bytes: c.1.clone() })
+        let s = Storage.new(.{})
+        assert drive(mut s, mut bucket, 0, .Activate { actor: "a", epoch: 5 })
+            == [Effect.Failed { actor: "a", epoch: 5, reason: c.2.clone() }]
+    }
+    let s = Storage.new(.{})
+    let list = only_send(s.step(0, .Activate { actor: "a", epoch: 5 }))?
+    let get = only_send(s.step(0, .Completed { id: list.id, reply: .Listed { keys: [key], next: .None } }))?
+    assert s.step(0, .Completed { id: get.id, reply: .Missing })
+        == [Effect.Failed { actor: "a", epoch: 5, reason: .ObjectGone { name: nm(1, 1, 1) } }]
+}
+
+test "a listing in pages is read to the end before the plan is made" {
+    let s = Storage.new(.{})
+    let one = only_send(s.step(0, .Activate { actor: "a", epoch: 5 }))?
+    let two = only_send(s.step(0, .Completed { id: one.id, reply: .Listed { keys: [object_key("a", nm(1, 1, 1))], next: .Some("t") } }))?
+    assert two.op == StoreOp.List { prefix: "actors/a/e", token: .Some("t") }
+    let get = only_send(s.step(0, .Completed { id: two.id, reply: .Listed { keys: [object_key("a", nm(2, 1, 4))], next: .None } }))?
+    assert get.op == StoreOp.Get { key: "actors/a/e2/1-4.ltx" }
+}
+
+test "an install must hand over a snapshot of exactly what was restored" {
+    let bucket = ObjectMap.new()
+    let old = active(mut bucket)
+    let _ = drive(mut old, mut bucket, 1, .Committed { frame: change("a", 1, 1) })
+    let s = Storage.new(.{})
+    let list = only_send(s.step(0, .Activate { actor: "a", epoch: 2 }))?
+    let get = only_send(s.step(0, .Completed { id: list.id, reply: bucket.apply(list.op) }))?
+    let _ = s.step(0, .Completed { id: get.id, reply: bucket.apply(get.op) })
+    let good = change("a", 2, 1)
+    let wrong: Vec<Option<Frame>> = [
+        .None, .Some(change("a", 2, 2)), .Some(change("b", 2, 1)), .Some(change("a", 1, 1)), .Some(Frame { max_txid: 2, ..good.clone() }),
+    ]
+    for base in wrong {
+        assert s.step(0, .Installed { actor: "a", epoch: 2, base: base.clone() })
+            == [Effect.Refused { actor: "a", epoch: 2, reason: .WrongBase { restored_txid: 1 } }]
+    }
+    let last = s.step(0, .Installed { actor: "a", epoch: 2, base: .Some(good) })
+    assert last.len() == 2 && last[0] == Effect.Restored { actor: "a", epoch: 2, txid: 1 }
+    // Restored, but not durable until this epoch's snapshot is stored.
+    assert !s.is_durable("a", 2, 1)
+    assert last[1] is .Send { id, op } && s.step(0, .Completed { id: id.clone(), reply: bucket.apply(op) })
+        == [Effect.Durable { actor: "a", epoch: 2, txid: 1 }]
+}
+
+test "snapshots come due by count, and a restore then reads only the snapshot and what follows" {
+    let bucket = ObjectMap.new()
+    let s = Storage.new(.{ snapshot_every: 3 })
+    let _ = drive(mut s, mut bucket, 0, .Activate { actor: "a", epoch: 1 })
+    let history: Vec<Frame> = []
+    for txid in 1u64..=4 {
+        assert !s.wants_snapshot("a")
+        history.push(change("a", 1, txid))
+        let _ = drive(mut s, mut bucket, txid, .Committed { frame: change("a", 1, txid) })
+    }
+    assert s.wants_snapshot("a")
+    let .Some(snap) = base_of("a", 1, history) else { return }
+    assert drive(mut s, mut bucket, 5, .Committed { frame: snap.clone() }).is_empty()
+    assert !s.wants_snapshot("a") && s.may_release("a")
+    // The same snapshot again would reuse its name.
+    assert s.step(5, .Committed { frame: snap.clone() }) == [Effect.Refused { actor: "a", epoch: 1, reason: .OutOfOrder { local_txid: 4 } }]
+    let _ = drive(mut s, mut bucket, 6, .Committed { frame: change("a", 1, 5) })
+    let next = Storage.new(.{})
+    let seen = drive(mut next, mut bucket, 0, .Activate { actor: "a", epoch: 2 })
+    assert seen[0] is .Install { frames, .. } && frames == [snap, change("a", 1, 5)]
+}
+
+test "actors do not disturb each other" {
+    let bucket = ObjectMap.new()
+    let s = Storage.new(.{})
+    for actor in ["m", "c", "z", "a"] { let _ = drive(mut s, mut bucket, 0, .Activate { actor: actor.clone(), epoch: 1 }) }
+    let _ = drive(mut s, mut bucket, 0, .Committed { frame: change("c", 1, 1) })
+    let _ = s.step(0, .Fence { actor: "m", epoch: 4 })
+    assert s.is_durable("c", 1, 1) && !s.is_durable("a", 1, 1)
+    assert s.status("m") is .Some(m) && m.epoch == 4 && m.stage is .Idle
+    assert s.status("z") is .Some(z) && z.epoch == 1 && z.stage is .Active
+}

@@ -1,0 +1,140 @@
+namespace ownership
+
+/// One run of one node. A restarted node must come back with a higher `boot`, so nothing the
+/// earlier run left in flight can be taken for the new run's.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    pub node: u64,
+    pub boot: u64,
+}
+
+/// The longest key S3 holds, in bytes.
+pub const KEY_MAX: u64 = 1024
+
+priv const LEASE_PREFIX: str = "leases/"
+
+/// An actor's name. Always one the store can hold a lease for.
+@derive(Eq, Ord, Hash, Show)
+pub struct ActorId { priv name: str }
+
+/// Why a name cannot be an actor's.
+@derive(Copy, Eq, Show)
+pub enum BadActorId {
+    Empty,
+    /// Its lease key would be longer than `KEY_MAX`.
+    TooLong,
+}
+
+pub fn ActorId.new(name: str) -> ActorId fails { BadActorId } {
+    if name.is_empty() { fail .Empty }
+    let actor = ActorId { name: name.clone() }
+    if lease_key(actor).len() > KEY_MAX { fail .TooLong }
+    actor
+}
+
+pub fn ActorId.name(a: ActorId) -> view str { a.name }
+
+/// The fencing token. Every new grant of an actor's lease carries a higher epoch than all before
+/// it, so storage can refuse work from an owner that has been replaced.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Epoch { pub n: u64 }
+
+/// The epoch after `e`, or `None` when there are no more.
+pub fn Epoch.next(e: Epoch) -> Option<Epoch> {
+    if e.n == std.u64.MAX { .None } else { .Some(Epoch { n: e.n + 1 }) }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LeaseStatus {
+    /// `holder` owns the actor until `expires_ms`.
+    Held,
+    /// `holder` gave it up. The record stays, so the next grant still gets a higher epoch.
+    Released,
+}
+
+/// The lease record of one actor, as the store holds it.
+@derive(Eq, Hash)
+pub struct Lease {
+    pub actor: ActorId,
+    pub holder: NodeId,
+    pub epoch: Epoch,
+    pub status: LeaseStatus,
+    /// On the holder's clock.
+    pub expires_ms: u64,
+}
+
+/// The store key of an actor's lease. Letters, digits, `-` and `_` stay as they are and every other
+/// byte becomes `%XX`, so different actors never share a key.
+pub fn lease_key(actor: ActorId) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = LEASE_PREFIX.clone()
+    for i in 0..actor.name.len() {
+        let b: u8 = actor.name.byte(i)
+        let plain: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if plain {
+            out.push(actor.name[i..i + 1])
+        } else {
+            let hi: u64 = b.to_u64() / 16
+            let lo: u64 = b.to_u64() % 16
+            out.push("%")
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+        }
+    }
+    out
+}
+
+/// Why bytes are not a lease record.
+@derive(Copy, Eq, Show)
+pub enum BadLease {
+    /// Too short to hold one.
+    Length,
+    /// Not a lease record, or one from a version this code does not know.
+    Format,
+    Status,
+    Actor,
+}
+
+// The record, all integers little-endian:
+//   0  "TBL1"        the format and its version
+//   4  status        0 held, 1 released
+//   5  holder.node   u64
+//  13  holder.boot   u64
+//  21  epoch         u64
+//  29  expires_ms    u64
+//  37  actor name    UTF-8, to the end
+priv const HEADER: u64 = 37
+priv const MAGIC: u32 = 0x314C4254
+
+/// The bytes of `lease`. Equal leases have equal bytes.
+pub fn Lease.encode(lease: Lease) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER + lease.actor.name.len())
+    out.push_u32_le(MAGIC)
+    out.push_byte(match lease.status { .Held => 0, .Released => 1 })
+    out.push_u64_le(lease.holder.node)
+    out.push_u64_le(lease.holder.boot)
+    out.push_u64_le(lease.epoch.n)
+    out.push_u64_le(lease.expires_ms)
+    out.push_str(lease.actor.name)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read a lease record. Accepts exactly the bytes `Lease.encode` writes.
+pub fn Lease.decode(bytes: [u8]) -> Lease fails { BadLease } {
+    if bytes.len() < HEADER { fail .Length }
+    if std.bytes.load_u32_le(bytes, 0) != MAGIC { fail .Format }
+    let status: LeaseStatus = match bytes[4] {
+        0 => .Held,
+        1 => .Released,
+        _ => fail .Status,
+    }
+    let name: str = std.text.from_utf8_slice(bytes[HEADER..bytes.len()]) catch { std.Malformed { .. } => fail .Actor }
+    let actor: ActorId = ActorId.new(name) catch { BadActorId.Empty | BadActorId.TooLong => fail .Actor }
+    Lease {
+        actor,
+        holder: NodeId { node: std.bytes.load_u64_le(bytes, 5), boot: std.bytes.load_u64_le(bytes, 13) },
+        epoch: Epoch { n: std.bytes.load_u64_le(bytes, 21) },
+        status,
+        expires_ms: std.bytes.load_u64_le(bytes, 29),
+    }
+}

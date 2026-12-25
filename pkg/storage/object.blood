@@ -1,0 +1,136 @@
+namespace storage
+
+// Object names, the restore plan over a listing, and the store operations the coordinator asks for.
+//
+//   actors/<actor>/e<epoch>/<min_txid>-<max_txid>.ltx
+//
+// Each epoch has its own folder, so a late write from a fenced owner can only land in a folder
+// that no newer owner reads once it has stored its own snapshot.
+
+/// What an object's name says about the change file in it.
+@derive(Copy, Eq, Hash, Show)
+pub struct Name {
+    pub epoch: u64,
+    pub min_txid: u64,
+    pub max_txid: u64,
+}
+
+@derive(Eq, Hash, Show)
+pub enum StoreOp {
+    /// Store the object only if the key is free (`If-None-Match: *`).
+    PutAbsent { key: str, bytes: Vec<u8> },
+    Get { key: str },
+    /// `token` continues an earlier page.
+    List { prefix: str, token: Option<str> },
+}
+
+@derive(Eq, Hash, Show)
+pub enum StoreReply {
+    Stored,
+    /// The key already holds an object.
+    Conflict,
+    Found { bytes: Vec<u8> },
+    Missing,
+    Listed { keys: Vec<str>, next: Option<str> },
+    /// No answer, or an error that says nothing about what happened.
+    Failed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlanError {
+    /// Two files in the newest epoch claim the same transaction.
+    Overlap { txid: u64 },
+}
+
+/// `/` separates key parts, so an actor's own `/` is escaped and no actor's folder is inside
+/// another's.
+priv fn escape(actor: str) -> str { actor.replace("%", "%25").replace("/", "%2F") }
+
+/// The prefix every change file of this actor starts with.
+pub fn list_prefix(actor: str) -> str { "actors/${escape(actor)}/e" }
+
+pub fn object_key(actor: str, n: Name) -> str {
+    "${list_prefix(actor)}${n.epoch}/${n.min_txid}-${n.max_txid}.ltx"
+}
+
+/// The name in a key, or `None` unless [[object_key]] writes exactly this key for it.
+pub fn parse_key(actor: str, key: str) -> Option<Name> {
+    let prefix = list_prefix(actor)
+    if !key.starts_with(prefix) || !key.ends_with(".ltx") { return .None }
+    let middle = key[prefix.len()..key.len() - 4].clone()
+    let numbers = middle.replace("/", "-").split("-")
+    if numbers.len() != 3 { return .None }
+    let name = try {
+        Name {
+            epoch: std.num.parse_u64(numbers[0])?,
+            min_txid: std.num.parse_u64(numbers[1])?,
+            max_txid: std.num.parse_u64(numbers[2])?,
+        }
+    } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if name.min_txid == 0 || name.min_txid > name.max_txid { return .None }
+    if object_key(actor, name) == key { .Some(name) } else { .None }
+}
+
+/// The files a restore applies, in order: from the newest epoch that has a snapshot, its newest
+/// snapshot and then the unbroken run of files after it. Empty means a new actor.
+///
+/// An epoch without a snapshot belongs to an owner that died before storing one, so it holds
+/// nothing anyone was told is durable. Uploads go in order, so a file past a gap was never
+/// reported durable either, and a listing may show it before the one it follows.
+pub fn plan_restore(listed: Vec<Name>) -> Vec<Name> fails { PlanError } {
+    let base: Option<Name> = .None
+    for n in listed {
+        if n.min_txid != 1 { continue }
+        let newer = match base {
+            .Some(b) => n.epoch > b.epoch || (n.epoch == b.epoch && n.max_txid > b.max_txid),
+            .None => true,
+        }
+        if newer { base = .Some(n) }
+    }
+    let plan: Vec<Name> = []
+    let .Some(first) = base else { return plan }
+    plan.push(first)
+    let rest = listed.filter { n => n.epoch == first.epoch && n.min_txid > first.max_txid }
+    rest.sort_by { a, b => a.min_txid.cmp(b.min_txid) }
+    let txid = first.max_txid
+    for n in rest {
+        if n.min_txid <= txid { fail .Overlap { txid: n.min_txid } }
+        if n.min_txid - 1 != txid { break }
+        plan.push(n)
+        txid = n.max_txid
+    }
+    plan
+}
+
+/// An object store in memory: what the operations mean, for tests and simulators.
+@derive(Eq, Hash)
+pub struct ObjectMap {
+    /// Sorted by key.
+    priv objects: Vec<(str, Vec<u8>)>,
+}
+
+pub fn ObjectMap.new() -> ObjectMap { ObjectMap { objects: [] } }
+
+pub fn ObjectMap.len(m: ObjectMap) -> u64 { m.objects.len() }
+
+/// Carries out one operation. Listings come back whole, in key order.
+pub fn ObjectMap.apply(mut m: ObjectMap, op: StoreOp) -> StoreReply {
+    match op {
+        .PutAbsent { key, bytes } => {
+            let at: u64 = 0
+            while at < m.objects.len() && m.objects[at].0 < key { at += 1 }
+            if at < m.objects.len() && m.objects[at].0 == key { return .Conflict }
+            m.objects.insert(at, (key.clone(), bytes.clone())) ?? ()
+            .Stored
+        }
+        .Get { key } => {
+            for o in m.objects { if o.0 == key { return .Found { bytes: o.1.clone() } } }
+            .Missing
+        }
+        .List { prefix, .. } => {
+            let keys: Vec<str> = []
+            for o in m.objects { if o.0.starts_with(prefix) { keys.push(o.0.clone()) } }
+            .Listed { keys, next: .None }
+        }
+    }
+}

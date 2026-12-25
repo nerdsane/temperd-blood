@@ -1,0 +1,302 @@
+/// The timer core one step at a time. `timers_model_tests.blood` checks its one rule in every order.
+namespace execution
+
+priv const MIN: u64 = 60_000
+
+/// A core with a lease and `a` loaded at epoch 5. Its scanner election is under way as request 1.
+priv fn holding(change: TimerChange) -> Timers {
+    let t = Timers.new(.{}, 7)
+    let _ = t.step(0, .LeaseReady)
+    let _ = t.step(0, .ActorLoaded { actor: "a", epoch: 5, change: change.clone() })
+    t
+}
+
+priv fn due_at(ms: u64, current: Option<str>) -> TimerChange {
+    TimerChange { earliest_ms: .Some(ms), current: current.clone() }
+}
+
+priv fn key_of(minute: u64, actor: str, sequence: u64) -> str {
+    wake_key(EntryName { minute_ms: minute * MIN, actor: actor.clone(), epoch: 5, sequence })
+}
+
+priv fn plan(mut t: Timers, now_ms: u64, work: u64, change: TimerChange) -> Vec<TimerEffect> {
+    t.step(now_ms, .Plan { actor: "a", epoch: 5, work, change: change.clone(), moving: false })
+}
+
+// ---- The table ----
+
+test "a table fires its earliest timer once it is due" {
+    let t = TimerTable.new()
+    t.set("late", 500, 0)
+    t.set("soon", 200, 0)
+    assert t.change() == TimerChange { earliest_ms: .Some(200), current: .None }
+    assert t.due(199) == .None
+    assert t.due(200) == .Some(TimerRow { name: "soon", due_ms: 200, attempt: 0, retries: 0 })
+    assert t.cancel("soon")
+    assert !t.cancel("soon")
+    assert t.change().earliest_ms == .Some(500)
+    // Setting a timer again moves it.
+    t.set("late", 900, 0)
+    assert t.rows.len() == 1
+    assert t.change().earliest_ms == .Some(900)
+}
+
+test "a failed firing backs off until its retries run out" {
+    let t = TimerTable.new()
+    t.set("x", 100, 2)
+    assert t.failed("x", 1_000)
+    assert t.change().earliest_ms == .Some(3_000)
+    assert t.failed("x", 3_000)
+    assert t.change().earliest_ms == .Some(7_000)
+    assert !t.failed("x", 7_000)
+    assert t.rows.is_empty()
+}
+
+// ---- Entries ----
+
+test "the first timer stores an entry before its commit, and tells the run when it is there" {
+    let t = holding(TimerChange {})
+    let key = key_of(3, "a", 1)
+    assert plan(mut t, 10, 40, due_at(3 * MIN + 5, .None)) == [
+        .Planned { actor: "a", work: 40, edit: .Set { key: key.clone() }, retire: [], wait: true },
+        .PutEntry { request: 2, key },
+    ]
+    assert t.step(20, .EntryPut { request: 2, answer: .Stored }) == [.EntryStored { actor: "a", work: 40 }]
+    assert t.step(21, .EntryPut { request: 2, answer: .Stored }).is_empty()
+}
+
+test "a deadline the current entry covers stores nothing" {
+    let key = key_of(3, "a", 1)
+    let t = holding(due_at(3 * MIN, .Some(key.clone())))
+    assert plan(mut t, 10, 40, due_at(9 * MIN, .Some(key)))
+        == [.Planned { actor: "a", work: 40, edit: .Keep, retire: [], wait: false }]
+}
+
+test "an earlier deadline stores a new entry and retires the old one" {
+    let old = key_of(3, "a", 1)
+    let t = holding(due_at(3 * MIN, .Some(old.clone())))
+    // Same epoch and sequence, another minute: still another key.
+    let new = key_of(2, "a", 1)
+    assert plan(mut t, 10, 40, due_at(2 * MIN + 59_999, .Some(old.clone()))) == [
+        .Planned { actor: "a", work: 40, edit: .Set { key: new.clone() }, retire: [old], wait: true },
+        .PutEntry { request: 2, key: new },
+    ]
+}
+
+test "cancelling the last timer clears its entry" {
+    let key = key_of(3, "a", 1)
+    let t = holding(due_at(3 * MIN, .Some(key.clone())))
+    assert plan(mut t, 10, 40, TimerChange { earliest_ms: .None, current: .Some(key.clone()) })
+        == [.Planned { actor: "a", work: 40, edit: .Clear, retire: [key.clone()], wait: false }]
+    assert t.step(11, .Committed { actor: "a", epoch: 5, change: TimerChange {} }).is_empty()
+    assert t.earliest_ms("a") == .None
+    // The delete goes out when the gate says so.
+    assert t.step(12, .Retire { entries: [key.clone()] }) == [.DeleteEntry { key }]
+}
+
+test "an entry write nobody answered is sent again, and one that landed before counts" {
+    let t = holding(TimerChange {})
+    let _ = plan(mut t, 0, 40, due_at(3 * MIN, .None))
+    let key = key_of(3, "a", 1)
+    assert t.step(5, .EntryPut { request: 2, answer: .Unknown }).is_empty()
+    assert t.next_wakeup_ms(5) == .Some(255)
+    assert t.step(255, .Tick) == [.PutEntry { request: 4, key: key.clone() }]
+    // This one gets no answer at all.
+    assert t.step(2_255, .Tick).is_empty()
+    assert t.step(2_505, .Tick) == [.PutEntry { request: 6, key }]
+    assert t.step(2_600, .EntryPut { request: 6, answer: .Exists }) == [.EntryStored { actor: "a", work: 40 }]
+}
+
+test "an entry write fails its run after the limit" {
+    let t = holding(TimerChange {})
+    let _ = plan(mut t, 0, 40, due_at(3 * MIN, .None))
+    assert t.step(30_000, .EntryPut { request: 2, answer: .Unknown }) == [.EntryFailed { actor: "a", work: 40 }]
+}
+
+test "a rolled-back run deletes its entry at once and never uses the name again" {
+    let t = holding(TimerChange {})
+    let _ = plan(mut t, 0, 40, due_at(3 * MIN, .None))
+    assert t.step(1, .Abandoned { actor: "a", epoch: 5, work: 39 }).is_empty()
+    assert t.step(1, .Abandoned { actor: "a", epoch: 5, work: 40 }) == [.DeleteEntry { key: key_of(3, "a", 1) }]
+    // Its write is forgotten, whatever the answer.
+    assert t.step(2, .EntryPut { request: 2, answer: .Stored }).is_empty()
+    assert plan(mut t, 3, 41, due_at(3 * MIN, .None)).contains(.PutEntry { request: 3, key: key_of(3, "a", 2) })
+}
+
+test "a run whose actor has left cannot keep the rule, so it fails" {
+    let t = holding(TimerChange {})
+    let _ = t.step(1, .ActorUnloaded { actor: "a", epoch: 4 })
+    let _ = t.step(1, .ActorUnloaded { actor: "a", epoch: 5 })
+    assert plan(mut t, 2, 40, due_at(3 * MIN, .None)) == [.EntryFailed { actor: "a", work: 40 }]
+}
+
+// ---- Deadlines ----
+
+test "a loaded actor's timer is due at its deadline" {
+    let t = holding(TimerChange {})
+    assert t.step(0, .Committed { actor: "a", epoch: 5, change: due_at(1_500, .None) }).is_empty()
+    assert t.step(1, .ScannerRead { request: 1, answer: .Unknown }).is_empty()
+    assert t.next_wakeup_ms(1) == .Some(1_500)
+    assert t.step(1_499, .Tick).is_empty()
+    assert t.step(1_500, .Tick) == [.Due { actor: "a", epoch: 5 }]
+    // It has been told, so it does not ask for another tick at once.
+    assert t.next_wakeup_ms(1_500) == .Some(20_000)
+}
+
+test "an entry whose minute came before its deadline moves once" {
+    let key = key_of(1, "a", 1)
+    let t = holding(due_at(9 * MIN, .Some(key.clone())))
+    assert !needs_reconcile(due_at(9 * MIN, .Some(key.clone())), MIN - 1)
+    assert needs_reconcile(due_at(9 * MIN, .Some(key.clone())), MIN)
+    assert t.step(MIN, .WakeArrived { actor: "a", entry: key.clone() }) == [.Reconcile { actor: "a", epoch: 5 }]
+    assert t.step(MIN, .WakeArrived { actor: "a", entry: key.clone() }).is_empty()
+    let moved = key_of(9, "a", 1)
+    assert t.step(MIN, .Plan { actor: "a", epoch: 5, work: 40, change: due_at(9 * MIN, .Some(key.clone())), moving: true }) == [
+        .Planned { actor: "a", work: 40, edit: .Set { key: moved.clone() }, retire: [key], wait: true },
+        .PutEntry { request: 2, key: moved },
+    ]
+}
+
+test "a wake loads its actor, and then a run decides about its entry" {
+    let t = Timers.new(.{}, 7)
+    let _ = t.step(0, .LeaseReady)
+    let entry = key_of(1, "b", 1)
+    assert t.step(MIN, .WakeArrived { actor: "b", entry: entry.clone() }) == [.Load { actor: "b" }]
+    // The table names another entry, so this one may be left over.
+    assert t.step(MIN, .ActorLoaded { actor: "b", epoch: 6, change: TimerChange {} })
+        == [.Cleanup { actor: "b", epoch: 6, entry: entry.clone() }]
+    // A refused load forgets the wake. The entry is still in the bucket.
+    let _ = t.step(MIN, .ActorUnloaded { actor: "b", epoch: 6 })
+    let _ = t.step(MIN, .WakeArrived { actor: "b", entry: entry.clone() })
+    let _ = t.step(MIN, .WakeRefused { actor: "b" })
+    assert t.step(MIN, .ActorLoaded { actor: "b", epoch: 7, change: due_at(MIN, .Some(entry)) })
+        == [.Due { actor: "b", epoch: 7 }]
+}
+
+// ---- The scan ----
+
+/// The elected scanner, with its first listing out as request 3.
+priv fn scanning(move config: TimerConfig, now_ms: u64) -> Timers {
+    let t = Timers.new(move config, 7)
+    assert t.step(now_ms, .LeaseReady) == [.ReadScanner { request: 1 }]
+    let record = ScannerRecord { holder: 7, expires_ms: now_ms + MIN }
+    assert t.step(now_ms, .ScannerRead { request: 1, answer: .Missing })
+        == [.WriteScanner { request: 2, expect: .None, record }]
+    assert t.step(now_ms, .ScannerWritten { request: 2, stored: true }) == [.ListEntries { request: 3, after: .None }]
+    assert t.is_scanner(now_ms)
+    t
+}
+
+priv fn wake(minute: u64, actor: str) -> TimerEffect { .Wake { actor: actor.clone(), entry: key_of(minute, actor, 1) } }
+
+test "a scan wakes every due entry and stops at the first that is not" {
+    let t = scanning(.{}, 5 * MIN)
+    let keys: Vec<str> = [key_of(1, "a", 1), "wake/1970-01-01/00/02/junk", key_of(5, "b", 1), key_of(6, "c", 1)]
+    assert t.step(5 * MIN, .Listed { request: 3, answer: .Listed { keys, more: true } }) == [wake(1, "a"), wake(5, "b")]
+}
+
+test "a scan goes on where the last page ended" {
+    let t = scanning(.{}, 5 * MIN)
+    assert t.step(5 * MIN, .Listed { request: 3, answer: .Listed { keys: [key_of(1, "a", 1)], more: true } })
+        == [wake(1, "a"), .ListEntries { request: 4, after: .Some(key_of(1, "a", 1)) }]
+    // The scanner's own record is the last key, and no entry.
+    assert t.step(5 * MIN, .Listed { request: 4, answer: .Listed { keys: [key_of(2, "b", 1), SCANNER_KEY.clone()], more: false } })
+        == [wake(2, "b")]
+}
+
+/// The next scan of a scanner whose record still holds.
+priv fn rescan(mut t: Timers, now_ms: u64, keys: Vec<str>) -> Vec<TimerEffect> {
+    t.scanner_until_ms = .Some(now_ms + 1)
+    for effect in t.step(now_ms, .Tick) {
+        if effect is .ListEntries { request, .. } {
+            return t.step(now_ms, .Listed { request, answer: .Listed { keys: keys.clone(), more: false } })
+        }
+    }
+    []
+}
+
+test "an entry already woken waits longer each time, until it is gone" {
+    let t = scanning(.{ rewake_cap_ms: 2 * MIN }, 5 * MIN)
+    let keys: Vec<str> = [key_of(1, "a", 1)]
+    let _ = t.step(5 * MIN, .Listed { request: 3, answer: .Listed { keys: keys.clone(), more: false } })
+    assert rescan(mut t, 6 * MIN, keys) == [wake(1, "a")]
+    assert rescan(mut t, 7 * MIN, keys).is_empty()
+    assert rescan(mut t, 8 * MIN, keys) == [wake(1, "a")]
+    assert rescan(mut t, 9 * MIN, keys).is_empty()
+    assert rescan(mut t, 10 * MIN, keys) == [wake(1, "a")]
+    // A scan that does not see it forgets it.
+    assert rescan(mut t, 11 * MIN, []).is_empty()
+    assert t.woken.is_empty()
+}
+
+test "a scan sends only so many first wakes, and the next takes the rest" {
+    let t = scanning(.{ wake_limit: 2 }, 5 * MIN)
+    let keys: Vec<str> = [key_of(1, "a", 1), key_of(1, "b", 1), key_of(1, "c", 1)]
+    assert t.step(5 * MIN, .Listed { request: 3, answer: .Listed { keys: keys.clone(), more: false } })
+        == [wake(1, "a"), wake(1, "b")]
+    // A second wake does not count toward the limit.
+    assert rescan(mut t, 6 * MIN, keys) == [wake(1, "a"), wake(1, "b"), wake(1, "c")]
+}
+
+test "a listing that fails or never answers is started over" {
+    let t = scanning(.{}, 5 * MIN)
+    assert t.step(5 * MIN, .Listed { request: 3, answer: .Failed }).is_empty()
+    assert rescan(mut t, 6 * MIN, [key_of(1, "a", 1)]) == [wake(1, "a")]
+}
+
+// ---- The election ----
+
+test "a node leaves a live scanner alone and replaces an expired one" {
+    let t = Timers.new(.{}, 7)
+    let _ = t.step(0, .LeaseReady)
+    let record = ScannerRecord { holder: 3, expires_ms: 20_001 }
+    assert t.step(0, .ScannerRead { request: 1, answer: .Found { etag: "e1", record } }).is_empty()
+    assert !t.is_scanner(0)
+    assert t.next_wakeup_ms(0) == .Some(20_000)
+    assert t.step(20_000, .Tick) == [.ReadScanner { request: 2 }]
+    assert t.step(20_001, .ScannerRead { request: 2, answer: .Found { etag: "e1", record } })
+        == [.WriteScanner { request: 3, expect: .Some("e1"), record: ScannerRecord { holder: 7, expires_ms: 80_001 } }]
+    // Another node was first.
+    assert t.step(20_002, .ScannerWritten { request: 3, stored: false }).is_empty()
+    assert !t.is_scanner(20_002)
+}
+
+test "a scanner renews its record without scanning early, and stops when another holds it" {
+    let t = scanning(.{}, 0)
+    let _ = t.step(0, .Listed { request: 3, answer: .Listed { keys: [], more: false } })
+    assert t.step(20_000, .Tick) == [.ReadScanner { request: 4 }]
+    let mine = ScannerRecord { holder: 7, expires_ms: MIN }
+    assert t.step(20_000, .ScannerRead { request: 4, answer: .Found { etag: "e2", record: mine } })
+        == [.WriteScanner { request: 5, expect: .Some("e2"), record: ScannerRecord { holder: 7, expires_ms: 80_000 } }]
+    assert t.step(20_000, .ScannerWritten { request: 5, stored: true }).is_empty()
+    assert t.is_scanner(79_999)
+    assert !t.is_scanner(80_000)
+    let _ = t.step(40_000, .Tick)
+    let theirs = ScannerRecord { holder: 3, expires_ms: 100_000 }
+    assert t.step(40_000, .ScannerRead { request: 6, answer: .Found { etag: "e3", record: theirs } }).is_empty()
+    assert !t.is_scanner(40_000)
+}
+
+test "a scanner record that does not parse is replaced" {
+    let t = Timers.new(.{}, 7)
+    let _ = t.step(0, .LeaseReady)
+    assert t.step(0, .ScannerRead { request: 1, answer: .Unreadable { etag: "e" } })
+        == [.WriteScanner { request: 2, expect: .Some("e"), record: ScannerRecord { holder: 7, expires_ms: MIN } }]
+}
+
+test "a scanner record keeps its shape in the bucket" {
+    let record = ScannerRecord { holder: 7, expires_ms: 60_000 }
+    assert std.json.encode(record) == "{\"holder\":7,\"expires_ms\":60000}"
+    assert std.json.decode<ScannerRecord>(std.json.encode(record))? == record
+}
+
+test "a stopped node forgets everything and hears nothing" {
+    let t = scanning(.{}, 0)
+    let _ = t.step(0, .ActorLoaded { actor: "a", epoch: 5, change: due_at(1, .None) })
+    assert t.step(1, .Stopped).is_empty()
+    assert !t.is_scanner(1)
+    assert t.next_wakeup_ms(1) == .None
+    assert t.step(2, .Listed { request: 3, answer: .Listed { keys: [key_of(0, "a", 1)], more: false } }).is_empty()
+    assert t.step(MIN, .Tick).is_empty()
+    assert t.step(MIN, .WakeArrived { actor: "a", entry: "x" }).is_empty()
+}

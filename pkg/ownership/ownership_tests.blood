@@ -1,0 +1,393 @@
+namespace ownership
+
+// Default timing: a lease of 10 s, renewal 6.7 s before expiry, requests given 2 s, 1 s of skew.
+priv const RENEW_AT: u64 = 3_300
+priv const EXPIRES: u64 = 10_000
+
+priv fn a_node(node: u64) -> Ownership fails { BadTiming } {
+    Ownership.new(NodeId { node, boot: 1 }, Timing {})?
+}
+
+priv fn cart() -> ActorId fails { BadActorId } { ActorId.new("cart")? }
+
+/// Step, answering every request from `store` at once, until nothing is left to send.
+/// Returns the other effects.
+priv fn run(mut own: Ownership, mut store: MemStore, now: u64, move event: Event) -> Vec<Effect> {
+    let seen: Vec<Effect> = []
+    let todo: Vec<Event> = [event]
+    while todo.len() > 0 {
+        let next: Event = todo.pop() catch { std.NotFound { .. } => return seen }
+        for e in step(mut own, now, next) {
+            if e is .Store { id, op } {
+                todo.push(.Reply { id: id.clone(), resp: MemStore.apply(mut store, op) })
+            } else {
+                seen.push(e.clone())
+            }
+        }
+    }
+    seen
+}
+
+/// The one request in `effects`.
+priv fn request(effects: Vec<Effect>) -> (RequestId, StoreOp) needs { std.test.Asserts } {
+    let found: Vec<(RequestId, StoreOp)> = []
+    for e in effects {
+        if e is .Store { id, op } { found.push((id.clone(), op.clone())) }
+    }
+    std.test.assert_eq("requests sent", found.len(), 1)
+    (found[0].0.clone(), found[0].1.clone())
+}
+
+/// The lease the store holds.
+priv fn stored(store: MemStore, actor: ActorId) -> Option<Lease> {
+    let .Some(object) = store.peek(lease_key(actor)) else { return .None }
+    let lease: Result<Lease, BadLease> = try Lease.decode(object.body)
+    lease.ok()
+}
+
+priv fn unknown(id: RequestId) -> Event { .Reply { id: id.clone(), resp: .Unknown } }
+
+test "a free actor is claimed, and its lease counts from the ask" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let (get, read) = request(step(mut own, 100, .Acquire { actor: cart()? }))
+    assert read == .Get { key: "leases/cart" }
+
+    let (put, claim) = request(step(mut own, 150, .Reply { id: get, resp: MemStore.apply(mut store, read) }))
+    assert claim is .PutIfAbsent { .. }
+    assert Ownership.authority(own, cart()?, 150).is_none()
+
+    // The answer takes 400 ms. The lease still ends 10 s after 150.
+    let got: Vec<Effect> = step(mut own, 550, .Reply { id: put, resp: MemStore.apply(mut store, claim) })
+    assert got == [Effect.Acquired { actor: cart()?, epoch: Epoch { n: 1 }, expires_ms: 10_150 }]
+    assert Ownership.authority(own, cart()?, 10_149) == .Some(Epoch { n: 1 })
+    assert Ownership.authority(own, cart()?, 10_150).is_none()
+    assert Ownership.owned(own, 550) == [cart()?]
+    assert stored(store, cart()?) == .Some(Lease {
+        actor: cart()?,
+        holder: NodeId { node: 1, boot: 1 },
+        epoch: Epoch { n: 1 },
+        status: .Held,
+        expires_ms: 10_150,
+    })
+}
+
+test "an owner renews well before its lease ends, under the same epoch" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    assert own.next_wakeup_ms() == .Some(RENEW_AT)
+    assert run(mut own, mut store, RENEW_AT - 1, .Timer).is_empty()
+
+    let got: Vec<Effect> = run(mut own, mut store, RENEW_AT, .Timer)
+    assert got == [Effect.Renewed { actor: cart()?, epoch: Epoch { n: 1 }, expires_ms: RENEW_AT + 10_000 }]
+    assert own.next_wakeup_ms() == .Some(2 * RENEW_AT)
+}
+
+test "a claim that landed with its answer lost is found by reading, not by writing again" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let (get, _read) = request(step(mut own, 0, .Acquire { actor: cart()? }))
+    let (put, claim) = request(step(mut own, 0, .Reply { id: get, resp: .NotFound }))
+    let _lost = MemStore.apply(mut store, claim)
+
+    let (again, reread) = request(step(mut own, 5, unknown(put)))
+    assert reread is .Get { .. }
+    let got: Vec<Effect> = step(mut own, 9, .Reply { id: again, resp: MemStore.apply(mut store, reread) })
+    assert got == [Effect.Acquired { actor: cart()?, epoch: Epoch { n: 1 }, expires_ms: EXPIRES }]
+}
+
+test "a claim that lands late cannot give two grants" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let (get, _read) = request(step(mut own, 0, .Acquire { actor: cart()? }))
+    let (put, late) = request(step(mut own, 0, .Reply { id: get, resp: .NotFound }))
+
+    // No answer within the limit, and the read shows nothing landed, so the node claims afresh.
+    let (get2, reread) = request(step(mut own, 2_000, .Timer))
+    let (put2, claim2) = request(step(mut own, 2_100, .Reply { id: get2, resp: MemStore.apply(mut store, reread) }))
+    // Now the first claim lands, and the second is refused.
+    let late_answer: StoreResp = MemStore.apply(mut store, late)
+    assert step(mut own, 2_150, .Reply { id: put, resp: late_answer }).is_empty()
+    let (get3, reread3) = request(step(mut own, 2_200, .Reply { id: put2, resp: MemStore.apply(mut store, claim2) }))
+
+    // The first claim is this node's own, so it owns the actor, until the first claim's end.
+    let got: Vec<Effect> = step(mut own, 2_300, .Reply { id: get3, resp: MemStore.apply(mut store, reread3) })
+    assert got == [Effect.Acquired { actor: cart()?, epoch: Epoch { n: 1 }, expires_ms: EXPIRES }]
+}
+
+test "a claim answered after its lease ended gives no authority" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let (get, _read) = request(step(mut own, 0, .Acquire { actor: cart()? }))
+    let (put, claim) = request(step(mut own, 0, .Reply { id: get, resp: .NotFound }))
+    let answer: StoreResp = MemStore.apply(mut store, claim)
+    // The process was paused, and its timer did not run.
+    let got: Vec<Effect> = run(mut own, mut store, EXPIRES, .Reply { id: put, resp: answer })
+    assert got == [Effect.Acquired { actor: cart()?, epoch: Epoch { n: 2 }, expires_ms: 2 * EXPIRES }]
+}
+
+test "a renewal that landed with its answer lost still counts" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    let (put, renewal) = request(step(mut own, RENEW_AT, .Timer))
+    let _lost = MemStore.apply(mut store, renewal)
+    let got: Vec<Effect> = run(mut own, mut store, RENEW_AT + 10, unknown(put))
+    assert got == [Effect.Renewed { actor: cart()?, epoch: Epoch { n: 1 }, expires_ms: RENEW_AT + 10_000 }]
+    // The next renewal replaces the record that landed.
+    assert run(mut own, mut store, 2 * RENEW_AT, .Timer) == [
+        Effect.Renewed { actor: cart()?, epoch: Epoch { n: 1 }, expires_ms: 2 * RENEW_AT + 10_000 },
+    ]
+}
+
+test "a renewal that did not land is tried again after a read" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    let (put, _renewal) = request(step(mut own, RENEW_AT, .Timer))
+    assert run(mut own, mut store, RENEW_AT + 10, unknown(put)).is_empty()
+    assert own.next_wakeup_ms() == .Some(RENEW_AT + 260)
+    assert run(mut own, mut store, RENEW_AT + 260, .Timer) == [
+        Effect.Renewed { actor: cart()?, epoch: Epoch { n: 1 }, expires_ms: RENEW_AT + 10_260 },
+    ]
+}
+
+test "with the store unreachable an owner only reads, and is fenced when its lease ends" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    let writes: u64 = 0
+    let reads: u64 = 0
+    let other: Vec<Effect> = []
+    while own.next_wakeup_ms() is .Some(now) {
+        for e in step(mut own, now, .Timer) {
+            if e is .Store { op, .. } {
+                if op.is_write() { writes += 1 } else { reads += 1 }
+            } else {
+                other.push(e.clone())
+            }
+        }
+        if now < EXPIRES { assert Ownership.authority(own, cart()?, now) == .Some(Epoch { n: 1 }) }
+    }
+    assert writes == 1
+    assert reads > 1
+    assert other == [Effect.Fenced { actor: cart()?, epoch: Epoch { n: 1 }, why: .Expired }]
+}
+
+test "another node takes over only after expiry and the clock allowance" {
+    let store = MemStore.new()
+    let first = a_node(1)?
+    let second = a_node(2)?
+    let _ = run(mut first, mut store, 0, .Acquire { actor: cart()? })
+    let free_at: u64 = EXPIRES + 1_000
+    let refused = Effect.Denied {
+        actor: cart()?,
+        why: .HeldBy { holder: NodeId { node: 1, boot: 1 }, epoch: Epoch { n: 1 }, free_at_ms: free_at },
+    }
+    assert run(mut second, mut store, 500, .Acquire { actor: cart()? }) == [refused.clone()]
+    assert run(mut second, mut store, free_at - 1, .Acquire { actor: cart()? }) == [refused.clone()]
+    assert run(mut second, mut store, free_at, .Acquire { actor: cart()? }) == [
+        Effect.Acquired { actor: cart()?, epoch: Epoch { n: 2 }, expires_ms: free_at + 10_000 },
+    ]
+    // The first node was paused through all of it. Whatever wakes it, it is fenced first.
+    assert Ownership.authority(first, cart()?, free_at).is_none()
+    assert step(mut first, free_at, .Release { actor: cart()? }) == [
+        Effect.Fenced { actor: cart()?, epoch: Epoch { n: 1 }, why: .Expired },
+    ]
+}
+
+test "a restarted node waits for its earlier run's lease" {
+    let store = MemStore.new()
+    let before = a_node(1)?
+    let _ = run(mut before, mut store, 0, .Acquire { actor: cart()? })
+    let after = Ownership.new(NodeId { node: 1, boot: 2 }, Timing {})?
+    assert run(mut after, mut store, 100, .Acquire { actor: cart()? })[0] is .Denied { why: .HeldBy { .. }, .. }
+    assert run(mut after, mut store, 11_000, .Acquire { actor: cart()? })[0] is .Acquired { .. }
+}
+
+test "a release ends authority at once and lets another node straight in" {
+    let store = MemStore.new()
+    let first = a_node(1)?
+    let _ = run(mut first, mut store, 0, .Acquire { actor: cart()? })
+    let effects: Vec<Effect> = step(mut first, 200, .Release { actor: cart()? })
+    assert effects[0] == .Fenced { actor: cart()?, epoch: Epoch { n: 1 }, why: .Released }
+    assert Ownership.authority(first, cart()?, 200).is_none()
+    assert step(mut first, 201, .Acquire { actor: cart()? }) == [Effect.Denied { actor: cart()?, why: .Releasing }]
+
+    let (id, op) = request(effects)
+    assert step(mut first, 210, .Reply { id, resp: MemStore.apply(mut store, op) }) == [
+        Effect.Released { actor: cart()?, epoch: Epoch { n: 1 }, outcome: .Stored },
+    ]
+    assert first.next_wakeup_ms().is_none()
+
+    let second = a_node(2)?
+    assert run(mut second, mut store, 220, .Acquire { actor: cart()? }) == [
+        Effect.Acquired { actor: cart()?, epoch: Epoch { n: 2 }, expires_ms: 10_220 },
+    ]
+}
+
+test "a release whose answer is lost is read back, not repeated" {
+    let store = MemStore.new()
+    let own = a_node(1)?
+    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    let (id, op) = request(step(mut own, 200, .Release { actor: cart()? }))
+    let _lost = MemStore.apply(mut store, op)
+    let (get, read) = request(step(mut own, 210, unknown(id)))
+    assert read is .Get { .. }
+    assert step(mut own, 220, .Reply { id: get, resp: MemStore.apply(mut store, read) }) == [
+        Effect.Released { actor: cart()?, epoch: Epoch { n: 1 }, outcome: .Stored },
+    ]
+}
+
+test "a release during a renewal still reaches the store" {
+    // Whether the renewal lands before the release, or never.
+    for lands in [true, false] {
+        let store = MemStore.new()
+        let own = a_node(1)?
+        let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+        let (_put, renewal) = request(step(mut own, RENEW_AT, .Timer))
+        if lands { let _ = MemStore.apply(mut store, renewal) }
+        let got: Vec<Effect> = run(mut own, mut store, RENEW_AT + 1, .Release { actor: cart()? })
+        assert got == [
+            Effect.Fenced { actor: cart()?, epoch: Epoch { n: 1 }, why: .Released },
+            Effect.Released { actor: cart()?, epoch: Epoch { n: 1 }, outcome: .Stored },
+        ]
+        assert stored(store, cart()?).map { move l => l.status } == .Some(.Released)
+        // If it was only slow, it is refused now.
+        assert lands || MemStore.apply(mut store, renewal) == .PreconditionFailed
+    }
+}
+
+test "a release the store never answers ends unconfirmed" {
+    let own = a_node(1)?
+    let store = MemStore.new()
+    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    let last: Vec<Effect> = step(mut own, 200, .Release { actor: cart()? })
+    while own.next_wakeup_ms() is .Some(now) { last = step(mut own, now, .Timer) }
+    assert last == [Effect.Released { actor: cart()?, epoch: Epoch { n: 1 }, outcome: .Unconfirmed }]
+}
+
+test "a cancelled claim gives back what it may have taken" {
+    let store = MemStore.new()
+    let own = a_node(1)?
+    // Before anything was written there is nothing to give back.
+    let _ = step(mut own, 0, .Acquire { actor: cart()? })
+    let cancelled = Effect.Denied { actor: cart()?, why: .Cancelled }
+    assert step(mut own, 1, .Release { actor: cart()? }) == [cancelled.clone()]
+    assert own.next_wakeup_ms().is_none()
+
+    let (get, _read) = request(step(mut own, 2, .Acquire { actor: cart()? }))
+    let (_put, claim) = request(step(mut own, 3, .Reply { id: get, resp: .NotFound }))
+    let _lost = MemStore.apply(mut store, claim)
+    assert run(mut own, mut store, 4, .Release { actor: cart()? }) == [
+        cancelled,
+        Effect.Released { actor: cart()?, epoch: Epoch { n: 1 }, outcome: .Stored },
+    ]
+}
+
+test "late, repeated and misdirected answers change nothing" {
+    let store = MemStore.new()
+    let own = a_node(1)?
+    let (get, read) = request(step(mut own, 0, .Acquire { actor: cart()? }))
+    let missing: StoreResp = MemStore.apply(mut store, read)
+    let (put, claim) = request(step(mut own, 0, .Reply { id: get.clone(), resp: missing.clone() }))
+    let ok: StoreResp = MemStore.apply(mut store, claim)
+    let _ = step(mut own, 0, .Reply { id: put.clone(), resp: ok.clone() })
+
+    let settled = own.clone()
+    let other_run = RequestId { node: NodeId { node: 1, boot: 0 }, ..put.clone() }
+    let other_actor = RequestId { actor: ActorId.new("other")?, ..put.clone() }
+    let _ = step(mut own, 0, .Reply { id: get, resp: missing })
+    let _ = step(mut own, 0, .Reply { id: put, resp: ok.clone() })
+    let _ = step(mut own, 0, .Reply { id: other_run, resp: ok.clone() })
+    let _ = step(mut own, 0, .Reply { id: other_actor, resp: ok })
+    assert own == settled
+}
+
+test "a clock that steps back does not bring a lease back" {
+    let store = MemStore.new()
+    let own = a_node(1)?
+    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    let _ = step(mut own, EXPIRES, .Acquire { actor: ActorId.new("other")? })
+    assert Ownership.authority(own, cart()?, 5_000).is_none()
+}
+
+test "an unreadable lease is never replaced" {
+    let store = MemStore.new()
+    let own = a_node(1)?
+    let _ = MemStore.apply(mut store, .PutIfAbsent { key: "leases/cart", body: [1, 2, 3] })
+    let got: Vec<Effect> = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    while own.next_wakeup_ms() is .Some(now) { got = run(mut own, mut store, now, .Timer) }
+    assert got == [Effect.Denied { actor: cart()?, why: .Unavailable }]
+    assert store.peek("leases/cart").map { move o => o.body } == .Some([1, 2, 3])
+
+    // Nor is another actor's lease under this actor's key.
+    let swapped = Lease {
+        actor: ActorId.new("other")?,
+        holder: NodeId { node: 9, boot: 1 },
+        epoch: Epoch { n: 1 },
+        status: .Released,
+        expires_ms: 0,
+    }
+    let _ = MemStore.apply(mut store, .PutIfMatch { key: "leases/cart", etag: "v1", body: swapped.encode() })
+    got = run(mut own, mut store, 9_000, .Acquire { actor: cart()? })
+    while own.next_wakeup_ms() is .Some(now) { got = run(mut own, mut store, now, .Timer) }
+    assert got == [Effect.Denied { actor: cart()?, why: .Unavailable }]
+}
+
+test "the last epoch is never passed" {
+    let store = MemStore.new()
+    let own = a_node(1)?
+    let last = Lease {
+        actor: cart()?,
+        holder: NodeId { node: 9, boot: 1 },
+        epoch: Epoch { n: std.u64.MAX },
+        status: .Released,
+        expires_ms: 0,
+    }
+    let _ = MemStore.apply(mut store, .PutIfAbsent { key: "leases/cart", body: last.encode() })
+    assert run(mut own, mut store, 0, .Acquire { actor: cart()? }) == [
+        Effect.Denied { actor: cart()?, why: .EpochExhausted },
+    ]
+}
+
+test "a record that is no longer this grant fences the owner" {
+    let store = MemStore.new()
+    let own = a_node(1)?
+    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+    let _ = MemStore.apply(mut store, .Delete { key: "leases/cart" })
+    assert run(mut own, mut store, RENEW_AT, .Timer) == [
+        Effect.Fenced { actor: cart()?, epoch: Epoch { n: 1 }, why: .Superseded },
+    ]
+}
+
+test "each actor has its own lease" {
+    let store = MemStore.new()
+    let own = a_node(1)?
+    let names: Vec<str> = ["m", "z", "a", "q", "b"]
+    for i in 0..names.len() {
+        let got: Vec<Effect> = run(mut own, mut store, i, .Acquire { actor: ActorId.new(names[i])? })
+        assert got[0] is .Acquired { .. }
+        assert own.validate().is_none()
+    }
+    let gone: Vec<Effect> = run(mut own, mut store, 100, .Release { actor: ActorId.new("m")? })
+    assert gone.len() == 2
+    let owned: Vec<str> = [a.name().to_owned() for a in Ownership.owned(own, 100)]
+    assert owned == ["a", "b", "q", "z"]
+    // One timer renews everything that is due.
+    assert run(mut own, mut store, RENEW_AT + 4, .Timer).len() == 4
+}
+
+test "timings that cannot work are refused" {
+    let bad: Vec<Timing> = [
+        Timing { request_ms: 0 },
+        Timing { retry_ms: 0 },
+        Timing { renew_before_ms: 10_000 },
+        Timing { request_ms: 6_700 },
+    ]
+    for timing in bad {
+        let made: Result<Ownership, BadTiming> = try Ownership.new(NodeId { node: 1, boot: 1 }, timing)
+        assert made is .Err(_)
+    }
+}

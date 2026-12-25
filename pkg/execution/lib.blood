@@ -1,7 +1,0 @@
-namespace execution
-
-pub fn version() -> u32 { 1u32 }
-
-test "execution stub" {
-    assert version() == 1u32
-}

@@ -1,0 +1,500 @@
+namespace storage
+
+// The coordinator's decisions. `Storage.step` takes a clock sample and an event and returns
+// effects. It does no I/O and reads no clock, so a simulator can replay any order of events.
+//
+// Two rules hold the design together:
+//
+// - A transaction is durable only when the store has answered for its change file, or for a
+//   snapshot that covers it, to the activation that is current now. Files go up one at a time in
+//   transaction order, so everything at or below `durable_txid` can be restored. That includes
+//   what an activation restored: it is durable again once this epoch's own snapshot is stored.
+// - An actor's `epoch` only rises. A commit, reply or activation from below it changes nothing.
+//
+// `Durable` says the bytes are stored, not that this node still owns the actor. As in the
+// reference, a reply to a client also needs an ownership check that passes after `Durable`.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Config {
+    /// How long a request may take before it counts as lost, besides time for its bytes.
+    pub request_ms: u64 = 5_000,
+    /// The wait after a first failure. It doubles up to `retry_max_ms`.
+    pub retry_base_ms: u64 = 100,
+    pub retry_max_ms: u64 = 5_000,
+    /// The largest object a read may meet: a read gets time for it, or it would time out forever.
+    pub largest_object_bytes: u64 = 1_073_741_824,
+    /// Change files between snapshots. A restore reads at most about this many.
+    pub snapshot_every: u64 = 64,
+}
+
+/// A file moves at this rate or better, or its request counts as lost.
+priv const SLOWEST_BYTES_PER_MS: u64 = 4096
+
+/// Which request a reply answers. The epoch keeps a reply to an earlier process from matching,
+/// because a restarted process claims a new epoch.
+@derive(Eq, Hash, Show)
+pub struct RequestId {
+    pub actor: str,
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Ownership confirmed this epoch for this node. Starts a restore. An epoch works once, and
+    /// epochs start at 1: every claim raises the epoch, and a second activation at one epoch
+    /// could write a second history into one folder.
+    Activate { actor: str, epoch: u64 },
+    /// The local database holds the restored rows. `base` is its snapshot, taken under the new
+    /// epoch, or `None` when the actor is new.
+    Installed { actor: str, epoch: u64, base: Option<Frame> },
+    /// The local database committed this file. Also takes a snapshot of everything committed.
+    Committed { frame: Frame },
+    Completed { id: RequestId, reply: StoreReply },
+    /// A request may have timed out, or a retry may be due.
+    Tick,
+    /// Another owner may hold the actor at this epoch: nothing below it may be uploaded.
+    Fence { actor: str, epoch: u64 },
+    /// Forget this activation. Files not yet stored are dropped; see [[Storage.may_release]].
+    Release { actor: str, epoch: u64 },
+}
+
+@derive(Eq, Show)
+pub enum Effect {
+    Send { id: RequestId, op: StoreOp },
+    /// Rebuild the local database from these files, in order. None means a new actor.
+    Install { actor: str, epoch: u64, frames: Vec<Frame> },
+    /// Handlers may run. A reply, even to a read, waits until the transaction it saw is durable.
+    Restored { actor: str, epoch: u64, txid: u64 },
+    /// The store holds everything through this transaction.
+    Durable { actor: str, epoch: u64, txid: u64 },
+    /// The event was not allowed and changed nothing.
+    Refused { actor: str, epoch: u64, reason: Refusal },
+    /// The activation is over. Going on could lose or fork stored history.
+    Failed { actor: str, epoch: u64, reason: Failure },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// A higher epoch has been seen.
+    StaleEpoch { current: u64 },
+    /// This epoch has already been activated or fenced.
+    EpochUsed,
+    /// No activation at this epoch is at the stage this event needs.
+    NotActive,
+    /// The file does not follow the last committed transaction.
+    OutOfOrder { local_txid: u64 },
+    BadFrame { error: LtxError },
+    /// The base snapshot is not a snapshot of exactly what was restored.
+    WrongBase { restored_txid: u64 },
+}
+
+@derive(Eq, Show)
+pub enum Failure {
+    UnknownObject { key: str },
+    BadHistory { error: PlanError },
+    /// An object the listing named is gone.
+    ObjectGone { name: Name },
+    CorruptObject { name: Name, error: LtxError },
+    /// An object's contents belong under another name.
+    MisfiledObject { name: Name },
+    /// The store holds other bytes under a file this activation wrote.
+    DifferentObject { name: Name },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage {
+    /// Not held here. `epoch` is still remembered.
+    Idle,
+    Listing,
+    Fetching,
+    /// Waiting for the caller to build the local database.
+    Installing,
+    Active,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Wait {
+    Ready,
+    Flight { seq: u64, deadline: u64 },
+    Backoff { until: u64 },
+}
+
+@derive(Eq, Hash)
+priv struct Upload { priv name: Name, priv bytes: Vec<u8> }
+
+@derive(Eq, Hash)
+priv struct Actor {
+    priv name: str,
+    /// The highest epoch seen, and the activation's own whenever the stage is not `Idle`.
+    priv epoch: u64,
+    priv stage: Stage = .Idle,
+    priv wait: Wait = .Ready,
+    priv attempts: u64 = 0,
+    /// Listing: the next page. Then the names seen, which become the plan.
+    priv token: Option<str> = .None,
+    priv names: Vec<Name> = [],
+    priv frames: Vec<Frame> = [],
+    /// Committed here and not confirmed stored. The front one is being sent.
+    priv outbox: Vec<Upload> = [],
+    /// The front file's key was taken: compare what is there.
+    priv read_back: bool = false,
+    priv local_txid: u64 = 0,
+    priv durable_txid: u64 = 0,
+    priv snapshot_txid: u64 = 0,
+    priv files_since_snapshot: u64 = 0,
+}
+
+/// What a caller can see of one actor.
+@derive(Copy, Eq, Show)
+pub struct Status {
+    pub epoch: u64,
+    pub stage: Stage,
+    pub local_txid: u64,
+    pub durable_txid: u64,
+    /// Files committed here and not confirmed stored.
+    pub pending: u64,
+}
+
+@derive(Eq, Hash)
+pub struct Storage {
+    priv config: Config,
+    priv next_seq: u64 = 0,
+    /// Sorted by name. An idle actor stays, because its epoch is the fence.
+    priv actors: Vec<Actor> = [],
+}
+
+pub fn Storage.new(config: Config) -> Storage { Storage { config } }
+
+/// The actor's index, or where it would go.
+priv fn locate(s: Storage, actor: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = s.actors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.actors[mid].name < actor { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < s.actors.len() && s.actors[lo].name == actor)
+}
+
+pub fn Storage.status(s: Storage, actor: str) -> Option<Status> {
+    let (i, found) = locate(s, actor)
+    if !found { return .None }
+    .Some(Status {
+        epoch: s.actors[i].epoch,
+        stage: s.actors[i].stage,
+        local_txid: s.actors[i].local_txid,
+        durable_txid: s.actors[i].durable_txid,
+        pending: s.actors[i].outbox.len(),
+    })
+}
+
+/// The durability gate: the store holds this transaction, and this activation is the current one.
+pub fn Storage.is_durable(s: Storage, actor: str, epoch: u64, txid: u64) -> bool {
+    let .Some(a) = s.status(actor) else { return false }
+    a.stage is .Active && a.epoch == epoch && txid <= a.durable_txid
+}
+
+/// Everything committed here is stored, so the actor can be unloaded without losing any of it.
+pub fn Storage.may_release(s: Storage, actor: str) -> bool {
+    let .Some(a) = s.status(actor) else { return false }
+    a.stage is .Active && a.pending == 0
+}
+
+/// Enough change files have gone by that the caller should commit a snapshot.
+pub fn Storage.wants_snapshot(s: Storage, actor: str) -> bool {
+    let (i, found) = locate(s, actor)
+    found && s.actors[i].stage is .Active && s.actors[i].files_since_snapshot >= s.config.snapshot_every
+}
+
+/// When to send the next `Tick`, on the clock `step` is given.
+pub fn Storage.next_wakeup(s: Storage) -> Option<u64> {
+    let soonest: Option<u64> = .None
+    for a in s.actors {
+        let at = match a.wait {
+            .Ready => continue,
+            .Flight { deadline, .. } => deadline,
+            .Backoff { until } => until,
+        }
+        soonest = .Some(std.num.min(at, soonest ?? at))
+    }
+    soonest
+}
+
+pub fn Storage.step(mut s: Storage, now_ms: u64, move event: Event) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    match move event {
+        .Activate { actor, epoch } => activate(mut s, now_ms, actor, epoch, mut out),
+        .Installed { actor, epoch, base } => installed(mut s, now_ms, actor, epoch, base, mut out),
+        .Committed { frame } => committed(mut s, now_ms, frame, mut out),
+        .Completed { id, reply } => {
+            let (i, found) = locate(s, id.actor)
+            // A reply to an ended activation, or one already given up on, says nothing now.
+            if found && s.actors[i].epoch == id.epoch && s.actors[i].wait is .Flight { seq, .. } && seq == id.seq {
+                completed(mut s, now_ms, i, move reply, mut out)
+            }
+        }
+        .Tick => {
+            for i in 0..s.actors.len() {
+                match s.actors[i].wait {
+                    .Flight { deadline, .. } if deadline <= now_ms => back_off(mut s, now_ms, i),
+                    .Backoff { until } if until <= now_ms => send(mut s, now_ms, i, mut out),
+                    _ => (),
+                }
+            }
+        }
+        .Fence { actor, epoch } => {
+            let i = entry(mut s, actor)
+            if epoch > s.actors[i].epoch { s.actors[i] = Actor { name: actor.clone(), epoch } }
+        }
+        .Release { actor, epoch } => {
+            let (i, found) = locate(s, actor)
+            if found && s.actors[i].epoch == epoch { s.actors[i] = Actor { name: actor.clone(), epoch } }
+        }
+    }
+    out
+}
+
+priv fn entry(mut s: Storage, actor: str) -> u64 {
+    let (i, found) = locate(s, actor)
+    if !found { s.actors.insert(i, Actor { name: actor.clone(), epoch: 0 }) ?? () }
+    i
+}
+
+priv fn refuse(mut out: Vec<Effect>, actor: str, epoch: u64, reason: Refusal) {
+    out.push(.Refused { actor: actor.clone(), epoch, reason })
+}
+
+/// The index of the activation at `epoch`, if it is at `stage`. Otherwise says why not.
+priv fn held(s: Storage, actor: str, epoch: u64, stage: Stage, mut out: Vec<Effect>) -> Option<u64> {
+    let (i, found) = locate(s, actor)
+    if found && epoch < s.actors[i].epoch {
+        refuse(mut out, actor, epoch, .StaleEpoch { current: s.actors[i].epoch })
+        return .None
+    }
+    if !found || epoch != s.actors[i].epoch || s.actors[i].stage != stage {
+        refuse(mut out, actor, epoch, .NotActive)
+        return .None
+    }
+    .Some(i)
+}
+
+priv fn give_up(mut s: Storage, i: u64, move reason: Failure, mut out: Vec<Effect>) {
+    let actor = s.actors[i].name.clone()
+    let epoch = s.actors[i].epoch
+    s.actors[i] = Actor { name: actor.clone(), epoch }
+    out.push(.Failed { actor, epoch, reason })
+}
+
+// ---- Requests. An actor has at most one, and its stage says which. ----
+
+/// What the actor's stage needs from the store next. A retry asks this again.
+priv fn next_op(a: Actor) -> Option<StoreOp> {
+    match a.stage {
+        .Listing => .Some(.List { prefix: list_prefix(a.name), token: a.token.clone() }),
+        .Fetching => .Some(.Get { key: object_key(a.name, a.names[a.frames.len()]) }),
+        .Active => {
+            if a.outbox.is_empty() { return .None }
+            let key = object_key(a.name, a.outbox[0].name)
+            if a.read_back { return .Some(.Get { key }) }
+            .Some(.PutAbsent { key, bytes: a.outbox[0].bytes.clone() })
+        }
+        .Idle | .Installing => .None,
+    }
+}
+
+priv fn send(mut s: Storage, now_ms: u64, i: u64, mut out: Vec<Effect>) {
+    s.actors[i].wait = .Ready
+    let .Some(op) = next_op(s.actors[i]) else { return }
+    let bytes = match op {
+        .PutAbsent { bytes, .. } => bytes.len(),
+        .Get { .. } => s.config.largest_object_bytes,
+        .List { .. } => 0,
+    }
+    let seq = s.next_seq
+    s.next_seq += 1
+    s.actors[i].wait = .Flight { seq, deadline: now_ms + s.config.request_ms + bytes / SLOWEST_BYTES_PER_MS }
+    out.push(.Send { id: RequestId { actor: s.actors[i].name.clone(), epoch: s.actors[i].epoch, seq }, op })
+}
+
+/// The request failed or got no answer. A file keeps its bytes, so sending it again is safe.
+priv fn back_off(mut s: Storage, now_ms: u64, i: u64) {
+    // Past 2^20 the cap has long decided, and a larger shift would overflow.
+    let delay = s.config.retry_base_ms * (1u64 << std.num.min(s.actors[i].attempts, 20))
+    s.actors[i].attempts += 1
+    s.actors[i].wait = .Backoff { until: now_ms + std.num.min(delay, s.config.retry_max_ms) }
+}
+
+priv fn completed(mut s: Storage, now_ms: u64, i: u64, move reply: StoreReply, mut out: Vec<Effect>) {
+    if reply is .Failed {
+        back_off(mut s, now_ms, i)
+        return
+    }
+    s.actors[i].attempts = 0
+    let stage = s.actors[i].stage
+    let read_back = s.actors[i].read_back
+    match move reply {
+        .Listed { keys, next } if stage is .Listing => listed(mut s, now_ms, i, keys, next, mut out),
+        .Found { bytes } if stage is .Fetching => fetched(mut s, now_ms, i, bytes, mut out),
+        .Missing if stage is .Fetching => {
+            let name = s.actors[i].names[s.actors[i].frames.len()]
+            give_up(mut s, i, .ObjectGone { name }, mut out)
+        }
+        .Stored if stage is .Active && !read_back => stored(mut s, now_ms, i, mut out),
+        // An attempt whose answer was lost may have stored it. Look.
+        .Conflict if stage is .Active && !read_back => {
+            s.actors[i].read_back = true
+            send(mut s, now_ms, i, mut out)
+        }
+        .Found { bytes } if stage is .Active && read_back => {
+            if bytes == s.actors[i].outbox[0].bytes {
+                stored(mut s, now_ms, i, mut out)
+            } else {
+                let name = s.actors[i].outbox[0].name
+                give_up(mut s, i, .DifferentObject { name }, mut out)
+            }
+        }
+        .Missing if stage is .Active && read_back => {
+            s.actors[i].read_back = false
+            send(mut s, now_ms, i, mut out)
+        }
+        // An answer to some other question tells nothing.
+        _ => back_off(mut s, now_ms, i),
+    }
+}
+
+// ---- Restore ----
+
+priv fn activate(mut s: Storage, now_ms: u64, actor: str, epoch: u64, mut out: Vec<Effect>) {
+    let i = entry(mut s, actor)
+    let current = s.actors[i].epoch
+    if epoch < current {
+        refuse(mut out, actor, epoch, .StaleEpoch { current })
+        return
+    }
+    if epoch == current {
+        refuse(mut out, actor, epoch, .EpochUsed)
+        return
+    }
+    s.actors[i] = Actor { name: actor.clone(), epoch, stage: .Listing }
+    send(mut s, now_ms, i, mut out)
+}
+
+priv fn listed(mut s: Storage, now_ms: u64, i: u64, keys: Vec<str>, next: Option<str>, mut out: Vec<Effect>) {
+    for key in keys {
+        let .Some(name) = parse_key(s.actors[i].name, key) else {
+            give_up(mut s, i, .UnknownObject { key: key.clone() }, mut out)
+            return
+        }
+        s.actors[i].names.push(name)
+    }
+    if next is .Some {
+        s.actors[i].token = next.clone()
+        send(mut s, now_ms, i, mut out)
+        return
+    }
+    match (try plan_restore(s.actors[i].names)) {
+        .Err(error) => give_up(mut s, i, .BadHistory { error }, mut out),
+        .Ok(plan) => {
+            s.actors[i].names = move plan
+            s.actors[i].stage = .Fetching
+            fetch_or_install(mut s, now_ms, i, mut out)
+        }
+    }
+}
+
+priv fn fetch_or_install(mut s: Storage, now_ms: u64, i: u64, mut out: Vec<Effect>) {
+    if s.actors[i].frames.len() < s.actors[i].names.len() {
+        send(mut s, now_ms, i, mut out)
+        return
+    }
+    let frames = std.mem.take(mut s.actors[i].frames)
+    let count = s.actors[i].names.len()
+    let txid = if count == 0 { 0 } else { s.actors[i].names[count - 1].max_txid }
+    s.actors[i].names.clear()
+    s.actors[i].wait = .Ready
+    s.actors[i].stage = .Installing
+    // Read from the store, but not durable yet: a replaced owner's late snapshot, in a folder
+    // newer than the one read here, would hide these files from the next restore. Only a snapshot
+    // in this epoch's own folder ends that.
+    s.actors[i].local_txid = txid
+    out.push(.Install { actor: s.actors[i].name.clone(), epoch: s.actors[i].epoch, frames })
+}
+
+priv fn fetched(mut s: Storage, now_ms: u64, i: u64, bytes: Vec<u8>, mut out: Vec<Effect>) {
+    let name = s.actors[i].names[s.actors[i].frames.len()]
+    match (try decode_frame(bytes)) {
+        .Err(error) => give_up(mut s, i, .CorruptObject { name, error }, mut out),
+        .Ok(frame) => {
+            if frame.actor != s.actors[i].name || name_of(frame) != name {
+                give_up(mut s, i, .MisfiledObject { name }, mut out)
+                return
+            }
+            s.actors[i].frames.push(frame)
+            fetch_or_install(mut s, now_ms, i, mut out)
+        }
+    }
+}
+
+priv fn installed(mut s: Storage, now_ms: u64, actor: str, epoch: u64, base: Option<Frame>, mut out: Vec<Effect>) {
+    let .Some(i) = held(s, actor, epoch, .Installing, mut out) else { return }
+    let txid = s.actors[i].local_txid
+    let right = match base {
+        .None => txid == 0,
+        .Some(f) => f.is_snapshot() && f.max_txid == txid && f.epoch == epoch && f.actor == actor,
+    }
+    if !right {
+        refuse(mut out, actor, epoch, .WrongBase { restored_txid: txid })
+        return
+    }
+    s.actors[i].stage = .Active
+    out.push(.Restored { actor: actor.clone(), epoch, txid })
+    // This epoch's folder must start with a snapshot, or nothing in it could be restored.
+    if base is .Some(f) { enqueue(mut s, now_ms, i, f, mut out) }
+}
+
+// ---- Uploads. One file at a time, in transaction order. ----
+
+priv fn name_of(f: Frame) -> Name { Name { epoch: f.epoch, min_txid: f.min_txid, max_txid: f.max_txid } }
+
+priv fn committed(mut s: Storage, now_ms: u64, frame: Frame, mut out: Vec<Effect>) {
+    let .Some(i) = held(s, frame.actor, frame.epoch, .Active, mut out) else { return }
+    let local_txid = s.actors[i].local_txid
+    let follows = frame.min_txid > local_txid && frame.min_txid - 1 == local_txid
+    // A second snapshot at one transaction would take a name already used.
+    let covers = frame.is_snapshot() && frame.max_txid == local_txid && local_txid > s.actors[i].snapshot_txid
+    if !follows && !covers {
+        refuse(mut out, frame.actor, frame.epoch, .OutOfOrder { local_txid })
+        return
+    }
+    enqueue(mut s, now_ms, i, frame, mut out)
+}
+
+priv fn enqueue(mut s: Storage, now_ms: u64, i: u64, frame: Frame, mut out: Vec<Effect>) {
+    match (try encode_frame(frame)) {
+        .Err(error) => refuse(mut out, frame.actor, frame.epoch, .BadFrame { error }),
+        .Ok(bytes) => {
+            s.actors[i].local_txid = frame.max_txid
+            if frame.is_snapshot() {
+                s.actors[i].snapshot_txid = frame.max_txid
+                s.actors[i].files_since_snapshot = 0
+            } else {
+                s.actors[i].files_since_snapshot += 1
+            }
+            s.actors[i].outbox.push(Upload { name: name_of(frame), bytes })
+            if s.actors[i].outbox.len() == 1 { send(mut s, now_ms, i, mut out) }
+        }
+    }
+}
+
+/// The store holds the front file's exact bytes.
+priv fn stored(mut s: Storage, now_ms: u64, i: u64, mut out: Vec<Effect>) {
+    let txid = s.actors[i].outbox[0].name.max_txid
+    s.actors[i].outbox.drop_front(1)
+    s.actors[i].read_back = false
+    if txid > s.actors[i].durable_txid {
+        s.actors[i].durable_txid = txid
+        out.push(.Durable { actor: s.actors[i].name.clone(), epoch: s.actors[i].epoch, txid })
+    }
+    send(mut s, now_ms, i, mut out)
+}

@@ -1,0 +1,316 @@
+/// Two nodes, each running both cores, over one bucket held in memory. Every request is answered at
+/// once and in order, so these tests show a whole path from end to end. The model tests are the ones
+/// that try every order.
+namespace execution
+
+priv struct FleetNode {
+    exec: Execution,
+    timers: Timers,
+    up: bool,
+    /// The one actor's database here, and the table each open transaction holds.
+    table: TimerTable,
+    seq: u64,
+    open: TimerTable,
+}
+
+priv struct Fired { name: str, node: u64, at_ms: u64 }
+
+priv struct Fleet {
+    now_ms: u64,
+    nodes: Vec<FleetNode>,
+    /// Whether frames reach the bucket. A commit made meanwhile sits on its node's disk.
+    storing: bool,
+    /// The bucket: the owner record, the owner's saved state, the wake entries and the scanner.
+    owner: Option<u64>,
+    epoch: u64,
+    saved: TimerTable,
+    saved_seq: u64,
+    entries: Vec<str>,
+    scanner: Option<ScannerRecord>,
+    scanner_writes: u64,
+    fired: Vec<Fired>,
+    /// The timer whose next firings fail, and how many of them.
+    failing: u64,
+    answers: Vec<ExecEffect>,
+}
+
+priv struct Todo { node: u64, input: Input }
+
+priv fn Fleet.new() -> Fleet {
+    let f = Fleet {
+        now_ms: 0,
+        nodes: [],
+        storing: true,
+        owner: .None,
+        epoch: 0,
+        saved: TimerTable.new(),
+        saved_seq: 0,
+        entries: [],
+        scanner: .None,
+        scanner_writes: 0,
+        fired: [],
+        failing: 0,
+        answers: [],
+    }
+    for n in 0..2 {
+        f.nodes.push(FleetNode {
+            exec: Execution.new(.{}),
+            timers: Timers.new(.{}, n + 1),
+            up: true,
+            table: TimerTable.new(),
+            seq: 0,
+            open: TimerTable.new(),
+        })
+        Fleet.run(mut f, n, .Exec(.LeaseReady))
+        Fleet.run(mut f, n, .Timer(.LeaseReady))
+    }
+    f
+}
+
+/// Give this node an input and do everything that follows from it.
+priv fn Fleet.run(mut f: Fleet, node: u64, move input: Input) {
+    let todo: Vec<Todo> = [Todo { node, input }]
+    while todo.try_remove(0) is .Some(next) {
+        let Todo { node: n, input: i } = move next
+        if !f.nodes[n].up { continue }
+        let now_ms = f.now_ms
+        let outputs = step_both(mut f.nodes[n].exec, mut f.nodes[n].timers, now_ms, move i)
+        for output in outputs { Fleet.perform(mut f, n, output, mut todo) }
+    }
+}
+
+priv fn Fleet.perform(mut f: Fleet, node: u64, output: Output, mut todo: Vec<Todo>) {
+    match output {
+        .Exec { effect } => {
+            if effect is .Reply { .. } | .Refuse { .. } { f.answers.push(effect.clone()) }
+            if Fleet.answer_exec(mut f, node, effect) is .Some(event) { todo.push(Todo { node, input: .Exec(event) }) }
+        },
+        .Timer { effect } => {
+            if effect is .Wake { actor, entry } {
+                // To the owner if it is up, or else to this node, which may claim the actor.
+                let at = if f.owner is .Some(o) && f.nodes[o].up { o } else { node }
+                let event: TimerEvent = .WakeArrived { actor: actor.clone(), entry: entry.clone() }
+                todo.push(Todo { node: at, input: .Timer(event) })
+            }
+            if Fleet.answer_timers(mut f, effect) is .Some(event) { todo.push(Todo { node, input: .Timer(event) }) }
+        },
+    }
+}
+
+priv fn Fleet.answer_exec(mut f: Fleet, node: u64, effect: ExecEffect) -> Option<ExecEvent> {
+    let actor: str = ACTOR.clone()
+    match effect {
+        .Load { work, .. } => {
+            f.owner = .Some(node)
+            f.epoch += 1
+            f.nodes[node].table = f.saved.clone()
+            f.nodes[node].seq = f.saved_seq
+            .Some(.Loaded { actor, work, epoch: f.epoch, seq: f.saved_seq, timers: f.saved.change() })
+        },
+        .Start { work, run, .. } => .Some(.Returned { actor, work, result: Fleet.handle(mut f, node, run) }),
+        .Commit { work, edit, .. } => {
+            let table: TimerTable = f.nodes[node].open.clone()
+            table.apply(edit)
+            f.nodes[node].table = table
+            f.nodes[node].seq += 1
+            .Some(.Committed { actor, work, seq: f.nodes[node].seq })
+        },
+        .Rollback { work, .. } => .Some(.RolledBack { actor, work }),
+        .Persist { epoch, seq, .. } => {
+            if !f.storing { return .None }
+            if epoch == f.epoch {
+                f.saved = f.nodes[node].table.clone()
+                f.saved_seq = f.nodes[node].seq
+            }
+            .Some(.FrameDurable { actor, epoch, seq })
+        },
+        .CheckLease { epoch, check, .. } => {
+            let verdict: LeaseVerdict = if epoch == f.epoch { .Current } else { .Lost }
+            .Some(.LeaseChecked { actor, epoch, check, verdict })
+        },
+        .Unload { work, .. } => {
+            f.owner = .None
+            .Some(.Unloaded { actor, work })
+        },
+        .Abort { work, .. } => .Some(.Aborted { actor, work }),
+        _ => .None,
+    }
+}
+
+/// The actor's code. A message is `set <minute>` or `cancel`, for the timer `t`.
+priv fn Fleet.handle(mut f: Fleet, node: u64, run: Run) -> RunResult {
+    let table: TimerTable = f.nodes[node].table.clone()
+    let timers = true
+    match run {
+        .Message { message } => {
+            let text = message.body.to_str() ?? ""
+            if text.starts_with("set ") {
+                table.set("t", (std.num.parse_u64(text[4..text.len()]) ?? 0) * 60_000, 2)
+            } else {
+                let _ = table.cancel("t")
+            }
+        },
+        .Timer => {
+            let .Some(row) = table.due(f.now_ms) else { return .NothingDue { timers: table.change() } }
+            if f.failing > 0 {
+                f.failing -= 1
+                return .Failed { error: "not yet", timer: .Some(row.name.clone()) }
+            }
+            let _ = table.cancel(row.name)
+            f.fired.push(Fired { name: row.name.clone(), node, at_ms: f.now_ms })
+        },
+        .Retry { timer } => { let _ = table.failed(timer, f.now_ms) },
+        .Reconcile => {
+            if !needs_reconcile(table.change(), f.now_ms) { return .NothingDue { timers: table.change() } }
+        },
+        .Cleanup { entry } => {
+            if table.current is .Some(current) && current == entry { return .NothingDue { timers: table.change() } }
+            timers = false
+        },
+    }
+    let change: Option<TimerChange> = if timers { .Some(table.change()) } else { .None }
+    f.nodes[node].open = table
+    .Ok { reply: [], sends: [], timers: change }
+}
+
+priv fn Fleet.answer_timers(mut f: Fleet, effect: TimerEffect) -> Option<TimerEvent> {
+    match effect {
+        .PutEntry { request, key } => {
+            f.entries.push(key.clone())
+            f.entries.sort()
+            .Some(.EntryPut { request, answer: .Stored })
+        },
+        .DeleteEntry { key } => {
+            f.entries.retain { k => k != key }
+            .None
+        },
+        .ListEntries { request, .. } => .Some(.Listed { request, answer: .Listed { keys: f.entries.clone(), more: false } }),
+        .ReadScanner { request } => {
+            let .Some(record) = f.scanner else { return .Some(.ScannerRead { request, answer: .Missing }) }
+            .Some(.ScannerRead { request, answer: .Found { etag: "${f.scanner_writes}", record } })
+        },
+        .WriteScanner { request, expect, record } => {
+            let etag: Option<str> = if f.scanner.is_some() { .Some("${f.scanner_writes}") } else { .None }
+            let stored = expect == etag
+            if stored {
+                f.scanner = .Some(record)
+                f.scanner_writes += 1
+            }
+            .Some(.ScannerWritten { request, stored })
+        },
+        _ => .None,
+    }
+}
+
+/// Let time pass up to this moment, waking each node whenever one of its cores asks for a tick.
+priv fn Fleet.pass_to(mut f: Fleet, until_ms: u64) {
+    loop {
+        let next: Option<u64> = .None
+        for n in f.nodes {
+            if !n.up { continue }
+            if n.exec.next_wakeup_ms() is .Some(at) { next = earlier(next, at) }
+            if n.timers.next_wakeup_ms(f.now_ms) is .Some(at) { next = earlier(next, at) }
+        }
+        let .Some(at_ms) = next else { break }
+        if at_ms > until_ms { break }
+        f.now_ms = std.num.max(at_ms, f.now_ms)
+        for i in 0..f.nodes.len() {
+            Fleet.run(mut f, i, .Exec(.Tick))
+            Fleet.run(mut f, i, .Timer(.Tick))
+        }
+    }
+    f.now_ms = until_ms
+}
+
+priv fn Fleet.tell(mut f: Fleet, node: u64, id: u64, text: str) {
+    let event: ExecEvent = .Deliver { actor: ACTOR.clone(), message: Message { id, body: std.bytes.of_str(text) } }
+    Fleet.run(mut f, node, .Exec(event))
+}
+
+priv fn answered(id: u64) -> ExecEffect { .Reply { message: id, outcome: .Ok { reply: [] } } }
+
+test "a timer fires at its deadline in a loaded actor, and its entry goes" {
+    let f = Fleet.new()
+    Fleet.tell(mut f, 1, 1, "set 3")
+    assert f.answers == [answered(1)]
+    assert f.entries == [wake_key(EntryName { minute_ms: 180_000, actor: "a", epoch: 1, sequence: 1 })]
+    Fleet.pass_to(mut f, 179_999)
+    assert f.fired.is_empty()
+    Fleet.pass_to(mut f, 180_000)
+    assert f.fired.len() == 1 && f.fired[0].node == 1 && f.fired[0].name == "t"
+    assert f.entries.is_empty()
+}
+
+test "a cancelled timer never fires" {
+    let f = Fleet.new()
+    Fleet.tell(mut f, 1, 1, "set 3")
+    Fleet.tell(mut f, 1, 2, "cancel")
+    assert f.entries.is_empty()
+    Fleet.pass_to(mut f, 1_800_000)
+    assert f.fired.is_empty()
+}
+
+test "a timer fires in an actor that unloaded long before" {
+    let f = Fleet.new()
+    Fleet.tell(mut f, 1, 1, "set 60")
+    Fleet.pass_to(mut f, 600_000)
+    assert f.nodes[1].exec.stage(ACTOR) is .Unloaded
+    assert f.entries.len() == 1
+    Fleet.pass_to(mut f, 3_600_000 + 60_000)
+    assert f.fired.len() == 1
+    // The scan that finds the entry runs once a minute.
+    assert f.fired[0].at_ms >= 3_600_000 && f.fired[0].at_ms <= 3_660_000
+    assert f.entries.is_empty()
+}
+
+test "a timer fires on another node after its own crashed" {
+    let f = Fleet.new()
+    Fleet.tell(mut f, 1, 1, "set 3")
+    f.nodes[1].up = false
+    Fleet.pass_to(mut f, 300_000)
+    assert f.fired.len() == 1 && f.fired[0].node == 0
+    assert f.entries.is_empty()
+}
+
+test "a timer fires after the scanner itself crashed" {
+    let f = Fleet.new()
+    assert f.nodes[0].timers.is_scanner(0)
+    Fleet.tell(mut f, 0, 1, "set 3")
+    f.nodes[0].up = false
+    Fleet.pass_to(mut f, 300_000)
+    assert f.nodes[1].timers.is_scanner(f.now_ms)
+    assert f.fired.len() == 1 && f.fired[0].node == 1
+}
+
+test "a timer whose commit was never stored is lost with it, and nobody was told otherwise" {
+    let f = Fleet.new()
+    f.storing = false
+    Fleet.tell(mut f, 1, 1, "set 3")
+    assert f.answers.is_empty()
+    assert f.entries.len() == 1
+    f.nodes[1].up = false
+    f.storing = true
+    Fleet.pass_to(mut f, 600_000)
+    assert f.fired.is_empty()
+    // The entry it left behind woke the actor once, and that run retired it.
+    assert f.entries.is_empty()
+}
+
+test "a firing that fails is tried again after a backoff" {
+    let f = Fleet.new()
+    f.failing = 2
+    Fleet.tell(mut f, 1, 1, "set 1")
+    Fleet.pass_to(mut f, 120_000)
+    // 2 s after the first failure and 4 s after the second.
+    assert f.fired.len() == 1 && f.fired[0].at_ms == 66_000
+}
+
+test "a firing that keeps failing stops after its retries" {
+    let f = Fleet.new()
+    f.failing = 100
+    Fleet.tell(mut f, 1, 1, "set 1")
+    Fleet.pass_to(mut f, 1_800_000)
+    assert f.fired.is_empty()
+    assert f.failing == 97
+    assert f.entries.is_empty()
+}

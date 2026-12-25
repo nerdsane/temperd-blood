@@ -1,0 +1,737 @@
+/// The timer core: it names wake entries, tracks each loaded actor's earliest deadline, retires
+/// entries, scans for due ones and elects the scanner. Like the actor core it does no I/O and reads
+/// no clock.
+///
+/// A timer is a row in its actor's database (`TimerTable`), so it is saved and lost with the rest of
+/// the actor's state. A wake entry is an empty object whose key names a minute and an actor, so a
+/// scan can find an unloaded actor whose timer is coming due, whichever node held it.
+///
+/// The one rule this protects: while an actor has a saved timer, the bucket holds an entry whose
+/// minute is at or before the earliest deadline. So a commit that needs a new entry waits until the
+/// bucket has it, and an entry is deleted only once a commit that no longer needs it is past the
+/// reply gate, or at once if its run rolled back.
+namespace execution
+
+@derive(Eq, Hash)
+pub struct TimerConfig {
+    /// The elected scanner lists `wake/` this often.
+    pub scan_ms: u64 = 60_000,
+    /// Every node reads the scanner record this often, and the scanner renews it.
+    pub scanner_renew_ms: u64 = 20_000,
+    /// How long a scanner record holds.
+    pub scanner_expiry_ms: u64 = 60_000,
+    /// The most first wakes one scan sends. The rest stay for a later scan.
+    pub wake_limit: u64 = 1_000,
+    /// The wait before an entry already woken is woken again, doubling up to the cap.
+    pub rewake_ms: u64 = 60_000,
+    pub rewake_cap_ms: u64 = 600_000,
+    /// A request still unanswered after this long has an unknown outcome.
+    pub request_ms: u64 = 2_000,
+    /// The wait before an entry write with an unknown outcome is sent again.
+    pub entry_retry_ms: u64 = 250,
+    /// An entry write unconfirmed after this long fails its run.
+    pub entry_limit_ms: u64 = 30_000,
+}
+
+// ---- The table an actor keeps in its database ----
+
+/// What an open transaction or a loaded database says about an actor's timers.
+@derive(Eq, Hash, Show)
+pub struct TimerChange {
+    /// The earliest deadline in the table.
+    pub earliest_ms: Option<u64> = .None,
+    /// The key of the current wake entry, as the table names it.
+    pub current: Option<str> = .None,
+}
+
+@derive(Eq, Hash, Show)
+pub struct TimerRow {
+    pub name: str,
+    pub due_ms: u64,
+    /// Firings that failed so far, and how many more may.
+    pub attempt: u64,
+    pub retries: u64,
+}
+
+/// An actor's timers and the name of its current wake entry. Handlers change it inside their
+/// transaction, and whoever stores actors saves it with the rest of the actor's state.
+@derive(Eq, Hash, Show)
+pub struct TimerTable {
+    pub rows: Vec<TimerRow>,
+    pub current: Option<str>,
+}
+
+pub fn TimerTable.new() -> TimerTable { TimerTable { rows: [], current: .None } }
+
+/// Set this timer, replacing one of the same name. A failed firing is tried again `retries` times.
+pub fn TimerTable.set(mut t: TimerTable, name: str, due_ms: u64, retries: u64) {
+    let _ = t.cancel(name)
+    // Past the year 9999 an entry's key would no longer sort by time.
+    t.rows.push(TimerRow { name: name.clone(), due_ms: std.num.min(due_ms, MAX_DEADLINE_MS), attempt: 0, retries })
+}
+
+/// Remove this timer, because it was cancelled or because it fired. False if there is none.
+pub fn TimerTable.cancel(mut t: TimerTable, name: str) -> bool {
+    let .Some(i) = t.position(name) else { return false }
+    t.rows.try_remove(i).is_some()
+}
+
+/// The timer to fire now: the earliest one whose deadline has passed.
+pub fn TimerTable.due(t: TimerTable, now_ms: u64) -> Option<TimerRow> {
+    let i = t.first()?
+    if t.rows[i].due_ms <= now_ms { .Some(t.rows[i].clone()) } else { .None }
+}
+
+/// Spend a retry on a firing that failed and move its deadline by the backoff. With no retries left
+/// the timer is removed. Returns whether it will fire again.
+pub fn TimerTable.failed(mut t: TimerTable, name: str, now_ms: u64) -> bool {
+    let .Some(i) = t.position(name) else { return false }
+    if t.rows[i].retries == 0 {
+        let _ = t.rows.try_remove(i)
+        return false
+    }
+    t.rows[i].due_ms = std.num.min(now_ms + backoff_ms(t.rows[i].attempt), MAX_DEADLINE_MS)
+    t.rows[i].attempt += 1
+    t.rows[i].retries -= 1
+    true
+}
+
+/// What the timer core needs to know about this table.
+pub fn TimerTable.change(t: TimerTable) -> TimerChange {
+    let earliest: Option<u64> = if t.first() is .Some(i) { .Some(t.rows[i].due_ms) } else { .None }
+    TimerChange { earliest_ms: earliest, current: t.current.clone() }
+}
+
+/// Write a commit's edit of the current wake entry.
+pub fn TimerTable.apply(mut t: TimerTable, edit: EntryEdit) {
+    match edit {
+        .Keep => {},
+        .Clear => { t.current = .None },
+        .Set { key } => { t.current = .Some(key.clone()) },
+    }
+}
+
+priv fn TimerTable.position(t: TimerTable, name: str) -> Option<u64> {
+    t.rows.find_index { r => r.name == name }
+}
+
+/// The row with the earliest deadline, the first set of those that tie.
+priv fn TimerTable.first(t: TimerTable) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..t.rows.len() {
+        if best is .Some(b) && t.rows[b].due_ms <= t.rows[i].due_ms { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+// ---- Events and effects ----
+
+/// `wake/scanner.json`: which process scans, and until when.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ScannerRecord { pub holder: u64, pub expires_ms: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PutAnswer {
+    Stored,
+    /// The key was already there. Entry names do not repeat, so an earlier send of it landed.
+    Exists,
+    Unknown,
+}
+
+@derive(Eq, Hash, Show)
+pub enum ListAnswer {
+    /// Keys in order. `more` says the listing goes on after the last one.
+    Listed { keys: Vec<str>, more: bool },
+    Failed,
+}
+
+@derive(Eq, Hash, Show)
+pub enum ScannerAnswer {
+    Missing,
+    Found { etag: str, record: ScannerRecord },
+    /// There is an object, but it does not parse as a `ScannerRecord`.
+    Unreadable { etag: str },
+    Unknown,
+}
+
+@derive(Eq, Hash, Show)
+pub enum TimerEvent {
+    /// This process holds a live lease. The scanner election starts.
+    LeaseReady,
+    /// This process stopped serving. Everything in memory is dropped.
+    Stopped,
+    /// Time passed. `Timers.next_wakeup_ms` says when the next one is useful.
+    Tick,
+    // From the actor core.
+    ActorLoaded { actor: str, epoch: u64, change: TimerChange },
+    ActorUnloaded { actor: str, epoch: u64 },
+    /// A run finished and its transaction is open. Answered by `Planned`.
+    Plan { actor: str, epoch: u64, work: u64, change: TimerChange, moving: bool },
+    /// The run's commit reached the database.
+    Committed { actor: str, epoch: u64, change: TimerChange },
+    /// A run found nothing to do, and this is what the table holds.
+    Observed { actor: str, epoch: u64, change: TimerChange, moving: bool },
+    /// The run rolled back.
+    Abandoned { actor: str, epoch: u64, work: u64 },
+    /// Entries whose tickets passed the reply gate.
+    Retire { entries: Vec<str> },
+    /// The actor core cannot load the actor. The entry stays, and a later scan tries again.
+    WakeRefused { actor: str },
+    /// A wake reached the node that should hold this actor.
+    WakeArrived { actor: str, entry: str },
+    // From the object store.
+    EntryPut { request: u64, answer: PutAnswer },
+    Listed { request: u64, answer: ListAnswer },
+    ScannerRead { request: u64, answer: ScannerAnswer },
+    /// `stored` is false when the condition failed and when nobody knows.
+    ScannerWritten { request: u64, stored: bool },
+}
+
+@derive(Eq, Hash, Show)
+pub enum TimerEffect {
+    // To the object store.
+    /// Create this empty object if it is absent. Answer `EntryPut`.
+    PutEntry { request: u64, key: str },
+    /// Delete this object. It needs no answer: a lost delete leaves an entry whose wake retires it.
+    DeleteEntry { key: str },
+    /// List keys under `WAKE_PREFIX`, in order, after this one. Answer `Listed`.
+    ListEntries { request: u64, after: Option<str> },
+    /// Read `SCANNER_KEY`. Answer `ScannerRead`.
+    ReadScanner { request: u64 },
+    /// Write `SCANNER_KEY` if it still has this etag, or is still absent. Answer `ScannerWritten`.
+    WriteScanner { request: u64, expect: Option<str>, record: ScannerRecord },
+    // To the actor core.
+    Load { actor: str },
+    /// The earliest deadline has passed.
+    Due { actor: str, epoch: u64 },
+    /// The current entry woke the actor early, so it should move.
+    Reconcile { actor: str, epoch: u64 },
+    /// A wake came from an entry that may not be current. A run decides from the database.
+    Cleanup { actor: str, epoch: u64, entry: str },
+    /// What a finished run does about its entry. With `wait`, `EntryStored` or `EntryFailed` follows.
+    Planned { actor: str, work: u64, edit: EntryEdit, retire: Vec<str>, wait: bool },
+    EntryStored { actor: str, work: u64 },
+    EntryFailed { actor: str, work: u64 },
+    // To whichever node owns the actor, or any node if none does.
+    /// A due entry names this actor. Deliver `WakeArrived` there.
+    Wake { actor: str, entry: str },
+}
+
+// ---- The core ----
+
+@derive(Eq, Hash)
+priv struct LoadedActor {
+    actor: str,
+    epoch: u64,
+    earliest_ms: Option<u64>,
+    current: Option<str>,
+    /// It lives in memory and only grows, so a rollback never gives a name back.
+    next_sequence: u64,
+    reconcile_asked: bool,
+    /// The entry of a run that has not committed or rolled back yet.
+    open: Option<OpenEntry>,
+}
+
+@derive(Eq, Hash)
+priv struct OpenEntry { work: u64, key: str }
+
+/// A write of an entry a run waits for.
+@derive(Eq, Hash)
+priv struct EntryWrite {
+    actor: str,
+    work: u64,
+    key: str,
+    /// Past this time the run fails.
+    limit_ms: u64,
+}
+
+@derive(Eq, Hash)
+priv enum Ask {
+    Entry { write: EntryWrite },
+    /// An entry write with an unknown outcome, waiting to be sent again.
+    EntryAgain { write: EntryWrite },
+    List,
+    ReadScanner,
+    WriteScanner { record: ScannerRecord },
+}
+
+@derive(Eq, Hash)
+priv struct Pending {
+    request: u64,
+    /// When an answer is overdue, or for `EntryAgain` when to send it.
+    at_ms: u64,
+    ask: Ask,
+}
+
+/// A wake that arrived for an actor not loaded here yet.
+@derive(Eq, Hash)
+priv struct WaitingWake { actor: str, entry: str }
+
+/// An entry this scanner has woken and may find again.
+@derive(Eq, Hash)
+priv struct Woken {
+    key: str,
+    /// Do not wake it again before this time.
+    at_ms: u64,
+    wait_ms: u64,
+    /// The last scan that saw it.
+    scan: u64,
+}
+
+@derive(Eq, Hash)
+pub struct Timers {
+    priv config: TimerConfig,
+    priv process: u64,
+    priv live: bool,
+    priv next_id: u64,
+    /// Sorted by actor.
+    priv actors: Vec<LoadedActor>,
+    priv waiting: Vec<WaitingWake>,
+    priv pending: Vec<Pending>,
+    /// Sorted by key.
+    priv woken: Vec<Woken>,
+    /// Until when this process's scanner record holds.
+    priv scanner_until_ms: Option<u64>,
+    priv elect_at_ms: u64,
+    priv scan_at_ms: u64,
+    /// Counts scans, and how many first wakes this one has sent.
+    priv scan: u64,
+    priv sent: u64,
+}
+
+/// `process` names this run of this node. No other process, and no earlier run of this one, may
+/// share it.
+pub fn Timers.new(move config: TimerConfig, process: u64) -> Timers {
+    Timers {
+        config,
+        process,
+        live: false,
+        next_id: 1,
+        actors: [],
+        waiting: [],
+        pending: [],
+        woken: [],
+        scanner_until_ms: .None,
+        elect_at_ms: 0,
+        scan_at_ms: 0,
+        scan: 0,
+        sent: 0,
+    }
+}
+
+/// Whether this process's scanner record still holds.
+pub fn Timers.is_scanner(t: Timers, now_ms: u64) -> bool {
+    t.scanner_until_ms is .Some(until) && now_ms < until
+}
+
+/// The earliest deadline of an actor loaded here.
+pub fn Timers.earliest_ms(t: Timers, actor: str) -> Option<u64> {
+    let i = Timers.find(t, actor)?
+    t.actors[i].earliest_ms
+}
+
+/// The time of the next `Tick` that has something to do.
+pub fn Timers.next_wakeup_ms(t: Timers, now_ms: u64) -> Option<u64> {
+    if !t.live { return .None }
+    let next: Option<u64> = .Some(t.elect_at_ms)
+    for p in t.pending { next = earlier(next, p.at_ms) }
+    if Timers.is_scanner(t, now_ms) && !Timers.is_listing(t) { next = earlier(next, t.scan_at_ms) }
+    for a in t.actors {
+        // An overdue actor has been told, so it does not keep the driver spinning.
+        if a.earliest_ms is .Some(at) && at > now_ms { next = earlier(next, at) }
+    }
+    next
+}
+
+/// Take one event at this time and return what to do about it, in order.
+pub fn Timers.step(mut t: Timers, now_ms: u64, move event: TimerEvent) -> Vec<TimerEffect> {
+    let out: Vec<TimerEffect> = []
+    if !t.live && !(event is .LeaseReady) { return out }
+    match move event {
+        .LeaseReady => {
+            t.live = true
+            t.elect_at_ms = now_ms
+            Timers.tick(mut t, now_ms, mut out)
+        },
+        .Stopped => {
+            t.live = false
+            t.actors.clear()
+            t.waiting.clear()
+            t.pending.clear()
+            Timers.lose_scanner(mut t)
+        },
+        .Tick => Timers.tick(mut t, now_ms, mut out),
+        .ActorLoaded { actor, epoch, change } => Timers.actor_loaded(mut t, now_ms, move actor, epoch, move change, mut out),
+        .ActorUnloaded { actor, epoch } => {
+            let .Some(i) = Timers.find_at(t, actor, epoch) else { return out }
+            let _ = t.actors.try_remove(i)
+            Timers.drop_writes(mut t, actor)
+        },
+        .Plan { actor, epoch, work, change, moving } => {
+            Timers.plan(mut t, now_ms, actor, epoch, work, change, moving, mut out)
+        },
+        .Committed { actor, epoch, change } => {
+            let .Some(i) = Timers.find_at(t, actor, epoch) else { return out }
+            t.actors[i].open = .None
+            t.actors[i].observe(move change)
+            t.actors[i].notice(now_ms, mut out)
+        },
+        .Observed { actor, epoch, change, moving } => {
+            let .Some(i) = Timers.find_at(t, actor, epoch) else { return out }
+            if moving { t.actors[i].reconcile_asked = false }
+            t.actors[i].observe(move change)
+            t.actors[i].notice(now_ms, mut out)
+        },
+        .Abandoned { actor, epoch, work } => {
+            let .Some(i) = Timers.find_at(t, actor, epoch) else { return out }
+            if !(t.actors[i].open is .Some(open) && open.work == work) { return out }
+            Timers.drop_writes(mut t, actor)
+            // No saved state names this entry, so it can go at once. A write of it that lands later
+            // leaves an entry a wake retires.
+            if t.actors[i].open.take() is .Some(open) { out.push(.DeleteEntry { key: open.key.clone() }) }
+        },
+        .Retire { entries } => {
+            for key in move entries { out.push(.DeleteEntry { key }) }
+        },
+        .WakeRefused { actor } => t.waiting.retain { w => w.actor != actor },
+        .WakeArrived { actor, entry } => Timers.wake_arrived(mut t, now_ms, move actor, move entry, mut out),
+        .EntryPut { request, answer } => {
+            let .Some(p) = Timers.take_pending(mut t, request) else { return out }
+            if p.ask is .Entry { write } { Timers.entry_answered(mut t, now_ms, write.clone(), answer, mut out) }
+        },
+        .Listed { request, answer } => {
+            let .Some(p) = Timers.take_pending(mut t, request) else { return out }
+            if p.ask is .List { Timers.listed(mut t, now_ms, move answer, mut out) }
+        },
+        .ScannerRead { request, answer } => {
+            let .Some(p) = Timers.take_pending(mut t, request) else { return out }
+            if p.ask is .ReadScanner { Timers.scanner_read(mut t, now_ms, move answer, mut out) }
+        },
+        .ScannerWritten { request, stored } => {
+            let .Some(p) = Timers.take_pending(mut t, request) else { return out }
+            if p.ask is .WriteScanner { record } && stored { Timers.scanner_written(mut t, now_ms, record, mut out) }
+        },
+    }
+    out
+}
+
+priv fn Timers.position(t: Timers, actor: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = t.actors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.actors[mid].actor < actor { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Timers.find(t: Timers, actor: str) -> Option<u64> {
+    let i = Timers.position(t, actor)
+    if i < t.actors.len() && t.actors[i].actor == actor { .Some(i) } else { .None }
+}
+
+/// The actor if it is loaded at exactly this epoch. News of any other epoch is stale.
+priv fn Timers.find_at(t: Timers, actor: str, epoch: u64) -> Option<u64> {
+    let i = Timers.find(t, actor)?
+    if t.actors[i].epoch == epoch { .Some(i) } else { .None }
+}
+
+// ---- Requests ----
+
+/// Remember a request and return the number its answer will carry.
+priv fn Timers.ask(mut t: Timers, at_ms: u64, move ask: Ask) -> u64 {
+    let request = take_id(mut t.next_id)
+    t.pending.push(Pending { request, at_ms, ask })
+    request
+}
+
+/// The request this answers. An answer after its time-out finds nothing.
+priv fn Timers.take_pending(mut t: Timers, request: u64) -> Option<Pending> {
+    let i = t.pending.find_index { p => p.request == request }?
+    t.pending.try_remove(i)
+}
+
+priv fn Timers.is_listing(t: Timers) -> bool { t.pending.any { p => p.ask is .List } }
+
+priv fn Timers.tick(mut t: Timers, now_ms: u64, mut out: Vec<TimerEffect>) {
+    let i: u64 = 0
+    while i < t.pending.len() {
+        if t.pending[i].at_ms > now_ms {
+            i += 1
+            continue
+        }
+        let .Some(p) = t.pending.try_remove(i) else { break }
+        match p.ask {
+            .Entry { write } => Timers.entry_answered(mut t, now_ms, write.clone(), .Unknown, mut out),
+            .EntryAgain { write } => Timers.send_entry(mut t, now_ms, write.clone(), mut out),
+            // The next scan starts over, and the next election reads the record again.
+            .List | .ReadScanner | .WriteScanner { .. } => {},
+        }
+    }
+    let electing = t.pending.any { p => p.ask is .ReadScanner | .WriteScanner { .. } }
+    if t.elect_at_ms <= now_ms && !electing {
+        t.elect_at_ms = now_ms + t.config.scanner_renew_ms
+        let request = Timers.ask(mut t, now_ms + t.config.request_ms, .ReadScanner)
+        out.push(.ReadScanner { request })
+    }
+    if t.scan_at_ms <= now_ms && Timers.is_scanner(t, now_ms) && !Timers.is_listing(t) {
+        Timers.start_scan(mut t, now_ms, mut out)
+    }
+    for a in t.actors {
+        if a.is_due(now_ms) { out.push(.Due { actor: a.actor.clone(), epoch: a.epoch }) }
+    }
+}
+
+// ---- Each loaded actor ----
+
+priv fn LoadedActor.is_due(a: LoadedActor, now_ms: u64) -> bool {
+    a.earliest_ms is .Some(at) && at <= now_ms
+}
+
+/// Record what the actor's table holds.
+priv fn LoadedActor.observe(mut a: LoadedActor, move change: TimerChange) {
+    let TimerChange { earliest_ms, current } = move change
+    a.earliest_ms = earliest_ms
+    a.current = current
+}
+
+/// Say what this actor needs now: a timer run, or a later entry than the one that has passed.
+priv fn LoadedActor.notice(mut a: LoadedActor, now_ms: u64, mut out: Vec<TimerEffect>) {
+    if a.is_due(now_ms) { out.push(.Due { actor: a.actor.clone(), epoch: a.epoch }) }
+    if !a.reconcile_asked && came_early(a.earliest_ms, a.current, now_ms) {
+        a.reconcile_asked = true
+        out.push(.Reconcile { actor: a.actor.clone(), epoch: a.epoch })
+    }
+}
+
+/// Whether the current entry's minute has come while the earliest deadline is in a later one. The
+/// entry would wake the actor on every scan until then. A `Run.Reconcile` asks this again with its
+/// table's `change` before it does anything.
+pub fn needs_reconcile(change: TimerChange, now_ms: u64) -> bool {
+    came_early(change.earliest_ms, change.current, now_ms)
+}
+
+priv fn came_early(earliest_ms: Option<u64>, current: Option<str>, now_ms: u64) -> bool {
+    let .Some(earliest) = earliest_ms else { return false }
+    let .Some(minute_ms) = entry_minute(current) else { return false }
+    minute_ms <= now_ms && minute_ms < minute_of(earliest)
+}
+
+priv fn entry_minute(key: Option<str>) -> Option<u64> {
+    let .Some(k) = key else { return .None }
+    let .Some(name) = parse_wake_key(k) else { return .None }
+    .Some(name.minute_ms)
+}
+
+priv fn Timers.actor_loaded(mut t: Timers, now_ms: u64, move actor: str, epoch: u64, move change: TimerChange, mut out: Vec<TimerEffect>) {
+    Timers.drop_writes(mut t, actor)
+    let i = Timers.position(t, actor)
+    if i < t.actors.len() && t.actors[i].actor == actor { let _ = t.actors.try_remove(i) }
+    let TimerChange { earliest_ms, current } = move change
+    let a = LoadedActor {
+        actor: actor.clone(),
+        epoch,
+        earliest_ms,
+        current,
+        next_sequence: 1,
+        reconcile_asked: false,
+        open: .None,
+    }
+    insert_at(mut t.actors, i, move a)
+    t.actors[i].notice(now_ms, mut out)
+    let arrived = [w.entry.clone() for w in t.waiting if w.actor == actor]
+    t.waiting.retain { w => w.actor != actor }
+    for entry in move arrived { Timers.wake_arrived(mut t, now_ms, actor.clone(), move entry, mut out) }
+}
+
+/// Decide what a run's commit does about its wake entry, and store a new one first if it needs one.
+priv fn Timers.plan(mut t: Timers, now_ms: u64, actor: str, epoch: u64, work: u64, change: TimerChange, moving: bool, mut out: Vec<TimerEffect>) {
+    let .Some(i) = Timers.find_at(t, actor, epoch) else {
+        out.push(.EntryFailed { actor: actor.clone(), work })
+        return
+    }
+    if moving { t.actors[i].reconcile_asked = false }
+    let old: Vec<str> = if change.current is .Some(key) { [key.clone()] } else { [] }
+    let .Some(earliest) = change.earliest_ms else {
+        // No timers are left, so the commit clears the entry and the gate retires it.
+        let edit: EntryEdit = if old.is_empty() { .Keep } else { .Clear }
+        out.push(.Planned { actor: actor.clone(), work, edit, retire: old, wait: false })
+        return
+    }
+    let covered = entry_minute(change.current) is .Some(minute_ms) && covers(minute_ms, earliest)
+    if covered && !moving {
+        out.push(.Planned { actor: actor.clone(), work, edit: .Keep, retire: [], wait: false })
+        return
+    }
+    let sequence = take_id(mut t.actors[i].next_sequence)
+    let key = wake_key(EntryName { minute_ms: minute_of(earliest), actor: actor.clone(), epoch, sequence })
+    t.actors[i].open = .Some(OpenEntry { work, key: key.clone() })
+    out.push(.Planned { actor: actor.clone(), work, edit: .Set { key: key.clone() }, retire: old, wait: true })
+    let limit_ms = now_ms + t.config.entry_limit_ms
+    Timers.send_entry(mut t, now_ms, EntryWrite { actor: actor.clone(), work, key, limit_ms }, mut out)
+}
+
+priv fn Timers.send_entry(mut t: Timers, now_ms: u64, move write: EntryWrite, mut out: Vec<TimerEffect>) {
+    let key: str = write.key.clone()
+    let request = Timers.ask(mut t, now_ms + t.config.request_ms, .Entry { write })
+    out.push(.PutEntry { request, key })
+}
+
+priv fn Timers.entry_answered(mut t: Timers, now_ms: u64, move write: EntryWrite, answer: PutAnswer, mut out: Vec<TimerEffect>) {
+    match answer {
+        .Stored | .Exists => out.push(.EntryStored { actor: write.actor.clone(), work: write.work }),
+        .Unknown if now_ms >= write.limit_ms => out.push(.EntryFailed { actor: write.actor.clone(), work: write.work }),
+        .Unknown => {
+            let at_ms = std.num.min(now_ms + t.config.entry_retry_ms, write.limit_ms)
+            let _ = Timers.ask(mut t, at_ms, .EntryAgain { write })
+        },
+    }
+}
+
+/// Forget the entry writes of an actor whose run no longer waits for one.
+priv fn Timers.drop_writes(mut t: Timers, actor: str) {
+    t.pending.retain { p =>
+        match p.ask {
+            .Entry { write } | .EntryAgain { write } => write.actor != actor,
+            .List | .ReadScanner | .WriteScanner { .. } => true,
+        }
+    }
+}
+
+priv fn Timers.wake_arrived(mut t: Timers, now_ms: u64, move actor: str, move entry: str, mut out: Vec<TimerEffect>) {
+    let .Some(i) = Timers.find(t, actor) else {
+        if !t.waiting.any({ w => w.actor == actor && w.entry == entry }) {
+            t.waiting.push(WaitingWake { actor: actor.clone(), entry })
+        }
+        out.push(.Load { actor })
+        return
+    }
+    if t.actors[i].current is .Some(current) && current == entry {
+        t.actors[i].notice(now_ms, mut out)
+    } else {
+        out.push(.Cleanup { actor, epoch: t.actors[i].epoch, entry })
+    }
+}
+
+// ---- The scan ----
+
+priv fn Timers.start_scan(mut t: Timers, now_ms: u64, mut out: Vec<TimerEffect>) {
+    t.scan += 1
+    t.sent = 0
+    t.scan_at_ms = now_ms + t.config.scan_ms
+    Timers.list(mut t, now_ms, .None, mut out)
+}
+
+priv fn Timers.list(mut t: Timers, now_ms: u64, move after: Option<str>, mut out: Vec<TimerEffect>) {
+    let request = Timers.ask(mut t, now_ms + t.config.request_ms, .List)
+    out.push(.ListEntries { request, after })
+}
+
+/// Wake the actor of each due entry, oldest first. Key order is time order, so the first entry not
+/// due ends the scan. A failed listing ends it too, and the next one starts at the oldest key.
+priv fn Timers.listed(mut t: Timers, now_ms: u64, move answer: ListAnswer, mut out: Vec<TimerEffect>) {
+    let .Listed { keys, more } = answer else { return }
+    let last: Option<str> = .None
+    for key in move keys {
+        if parse_wake_key(key) is .Some(name) {
+            if name.minute_ms > now_ms || !Timers.wake_entry(mut t, now_ms, key, name.actor, mut out) {
+                Timers.forget_gone(mut t, .Some(key))
+                return
+            }
+        }
+        last = .Some(key)
+    }
+    if more && last.is_some() {
+        Timers.list(mut t, now_ms, move last, mut out)
+    } else {
+        Timers.forget_gone(mut t, .None)
+    }
+}
+
+/// Wake this due entry's actor unless its last wake is too recent. False if this scan has sent all
+/// it may.
+priv fn Timers.wake_entry(mut t: Timers, now_ms: u64, key: str, actor: str, mut out: Vec<TimerEffect>) -> bool {
+    let i = Timers.woken_position(t, key)
+    if i < t.woken.len() && t.woken[i].key == key {
+        t.woken[i].scan = t.scan
+        if t.woken[i].at_ms > now_ms { return true }
+        t.woken[i].wait_ms = std.num.min(t.woken[i].wait_ms * 2, t.config.rewake_cap_ms)
+        t.woken[i].at_ms = now_ms + t.woken[i].wait_ms
+    } else {
+        if t.sent >= t.config.wake_limit { return false }
+        t.sent += 1
+        let wait_ms = t.config.rewake_ms
+        let entry = Woken { key: key.clone(), at_ms: now_ms + wait_ms, wait_ms, scan: t.scan }
+        insert_at(mut t.woken, i, move entry)
+    }
+    out.push(.Wake { actor: actor.clone(), entry: key.clone() })
+    true
+}
+
+priv fn Timers.woken_position(t: Timers, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = t.woken.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.woken[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Forget woken entries this scan passed without seeing: they are gone from the bucket. The scan
+/// went as far as `until`, or to the end.
+priv fn Timers.forget_gone(mut t: Timers, until: Option<str>) {
+    let scan = t.scan
+    let passed = if until is .Some(key) { Timers.woken_position(t, key) } else { t.woken.len() }
+    let kept: Vec<Woken> = []
+    let i: u64 = 0
+    for w in move std.mem.replace(mut t.woken, []) {
+        if i >= passed || w.scan == scan { kept.push(w) }
+        i += 1
+    }
+    t.woken = kept
+}
+
+// ---- The election ----
+
+priv fn Timers.scanner_read(mut t: Timers, now_ms: u64, move answer: ScannerAnswer, mut out: Vec<TimerEffect>) {
+    let expect: Option<str> = match move answer {
+        // The next election reads it again, and a holder keeps its time until then.
+        .Unknown => { return },
+        .Missing => {
+            Timers.lose_scanner(mut t)
+            .None
+        },
+        .Unreadable { etag } => {
+            Timers.lose_scanner(mut t)
+            .Some(etag)
+        },
+        .Found { etag, record } => {
+            if record.holder != t.process {
+                Timers.lose_scanner(mut t)
+                if record.expires_ms > now_ms { return }
+            }
+            .Some(etag)
+        },
+    }
+    let record = ScannerRecord { holder: t.process, expires_ms: now_ms + t.config.scanner_expiry_ms }
+    let request = Timers.ask(mut t, now_ms + t.config.request_ms, .WriteScanner { record })
+    out.push(.WriteScanner { request, expect, record })
+}
+
+priv fn Timers.scanner_written(mut t: Timers, now_ms: u64, record: ScannerRecord, mut out: Vec<TimerEffect>) {
+    let won = !Timers.is_scanner(t, now_ms)
+    t.scanner_until_ms = .Some(record.expires_ms)
+    // A new scanner knows nothing the last one did, and starts at the oldest key.
+    if won && !Timers.is_listing(t) {
+        t.woken.clear()
+        Timers.start_scan(mut t, now_ms, mut out)
+    }
+}
+
+priv fn Timers.lose_scanner(mut t: Timers) {
+    t.scanner_until_ms = .None
+    t.woken.clear()
+    t.pending.retain { p => !(p.ask is .List) }
+}

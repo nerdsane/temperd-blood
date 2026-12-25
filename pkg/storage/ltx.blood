@@ -1,0 +1,157 @@
+namespace storage
+
+// The change-file codec. One file carries the ordered row writes that take one actor from
+// `min_txid - 1` to `max_txid`, under the fencing epoch that wrote them. Like the reference's
+// LTX files, a file whose `min_txid` is 1 is a snapshot: it needs nothing before it. The layout
+// is temperd-blood's own (rows, not SQLite pages), so `ltx apply` cannot read it.
+//
+//   magic "TLTX"  4      version   u32
+//   epoch         u64    min_txid  u64    max_txid  u64
+//   actor length  u64    row count u64
+//   actor bytes
+//   rows          tag u8, key length u64, key [, value length u64, value]
+//   checksum      u64    FNV-1a of everything before it
+//
+// Integers are little-endian. Lengths are 64-bit so that no value has to be refused or cut.
+
+priv const MAGIC: u32 = 0x5854_4C54u32
+priv const VERSION: u32 = 1u32
+priv const HEADER_LEN: u64 = 48
+priv const CHECKSUM_LEN: u64 = 8
+priv const TAG_PUT: u8 = 1u8
+priv const TAG_DELETE: u8 = 2u8
+
+/// One row write. A file's mutations apply in order, so the last write to a key wins.
+@derive(Eq, Hash, Show)
+pub enum Mutation {
+    Put { key: str, val: Vec<u8> },
+    Delete { key: str },
+}
+
+/// One decoded change file.
+@derive(Eq, Hash, Show)
+pub struct Frame {
+    pub actor: str,
+    /// The fencing epoch of the owner that committed these rows.
+    pub epoch: u64,
+    pub min_txid: u64,
+    pub max_txid: u64,
+    pub ops: Vec<Mutation>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LtxError {
+    /// Fewer bytes than the file says it has.
+    Truncated,
+    BadMagic,
+    BadVersion,
+    /// The checksum does not match the bytes.
+    BadChecksum,
+    /// Bytes left over after the last row.
+    TrailingBytes,
+    BadTag,
+    /// The actor or a key is not UTF-8.
+    BadText,
+    /// Not `1 <= min_txid <= max_txid`.
+    BadTxidRange,
+    EmptyActor,
+}
+
+/// Whether this file stands on its own, so a restore may start from it.
+pub fn Frame.is_snapshot(f: Frame) -> bool { f.min_txid == 1 }
+
+priv fn check_frame(actor: str, min_txid: u64, max_txid: u64) fails { LtxError } {
+    if actor.is_empty() { fail .EmptyActor }
+    if min_txid == 0 || min_txid > max_txid { fail .BadTxidRange }
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, tag: u8, key: str) {
+    out.push_byte(tag)
+    out.push_u64_le(key.len())
+    out.push_str(key)
+}
+
+/// The file's bytes: the same frame always gives the same bytes. Refuses a frame `decode_frame`
+/// would refuse.
+pub fn encode_frame(f: Frame) -> Vec<u8> fails { LtxError } {
+    check_frame(f.actor, f.min_txid, f.max_txid)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(VERSION)
+    out.push_u64_le(f.epoch)
+    out.push_u64_le(f.min_txid)
+    out.push_u64_le(f.max_txid)
+    out.push_u64_le(f.actor.len())
+    out.push_u64_le(f.ops.len())
+    out.push_str(f.actor)
+    for op in f.ops {
+        match op {
+            .Put { key, val } => {
+                push_key(mut out, TAG_PUT, key)
+                out.push_u64_le(val.len())
+                out.push_bytes(val)
+            }
+            .Delete { key } => push_key(mut out, TAG_DELETE, key),
+        }
+    }
+    let sum = std.hash.fnv1a(out.view_of())
+    out.push_u64_le(sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Where a decode has reached in the checksummed part of a file.
+@derive(Copy)
+priv struct Reader { priv at: u64, priv end: u64 }
+
+priv fn take(mut r: Reader, len: u64) -> u64 fails { LtxError } {
+    // Subtraction only: a hostile length near 2^64 must not wrap past the end.
+    if len > r.end - r.at { fail .Truncated }
+    let from = r.at
+    r.at += len
+    from
+}
+
+priv fn take_u64(mut r: Reader, bytes: [u8]) -> u64 fails { LtxError } {
+    let at = take(mut r, 8)?
+    std.bytes.load_u64_le(bytes, at)
+}
+
+priv fn take_text(mut r: Reader, bytes: [u8], len: u64) -> str fails { LtxError } {
+    let at = take(mut r, len)?
+    try { std.text.from_utf8_slice(bytes[at..at + len])? } catch { std.Malformed { .. } => fail .BadText }
+}
+
+/// Reads a whole file, or refuses it. Nothing in the bytes is trusted before the checksum holds,
+/// and every byte must be accounted for.
+pub fn decode_frame(bytes: [u8]) -> Frame fails { LtxError } {
+    if bytes.len < HEADER_LEN + CHECKSUM_LEN { fail .Truncated }
+    if std.bytes.load_u32_le(bytes, 0) != MAGIC { fail .BadMagic }
+    if std.bytes.load_u32_le(bytes, 4) != VERSION { fail .BadVersion }
+    let end = bytes.len - CHECKSUM_LEN
+    if std.hash.fnv1a(bytes[0..end]) != std.bytes.load_u64_le(bytes, end) { fail .BadChecksum }
+    let r = Reader { at: 8, end }
+    let epoch = take_u64(mut r, bytes)?
+    let min_txid = take_u64(mut r, bytes)?
+    let max_txid = take_u64(mut r, bytes)?
+    let actor_len = take_u64(mut r, bytes)?
+    let count = take_u64(mut r, bytes)?
+    let actor = take_text(mut r, bytes, actor_len)?
+    check_frame(actor, min_txid, max_txid)?
+    let ops: Vec<Mutation> = []
+    for _ in 0..count {
+        let tag = bytes[take(mut r, 1)?]
+        let key_len = take_u64(mut r, bytes)?
+        let key = take_text(mut r, bytes, key_len)?
+        if tag == TAG_PUT {
+            let len = take_u64(mut r, bytes)?
+            let at = take(mut r, len)?
+            ops.push(.Put { key, val: bytes[at..at + len].to_vec() })
+        } else if tag == TAG_DELETE {
+            ops.push(.Delete { key })
+        } else {
+            fail .BadTag
+        }
+    }
+    if r.at != r.end { fail .TrailingBytes }
+    Frame { actor, epoch, min_txid, max_txid, ops }
+}

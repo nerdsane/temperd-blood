@@ -1,0 +1,854 @@
+/// The actor core: when each actor loads, which message runs next, when each reply leaves and when
+/// each actor unloads. Events go in and effects come out. It does no I/O and reads no clock, so a
+/// simulator can run any order of events and a model checker can check every one.
+///
+/// Whoever drives it performs each effect, in order, and answers it with the event its doc names.
+/// Answers may come in any order and at any time. An answer about work a fence has ended is ignored.
+///
+/// The reply gate: a commit sits only on this node's disk, so nothing a handler did may be seen
+/// outside until its LTX frame is in the object store and an ownership check that began after that
+/// has found this node still the owner. Without the second half, a frame written under a lost epoch
+/// looks saved, and the next owner never reads it.
+namespace execution
+
+@derive(Copy, Eq, Hash)
+pub struct ExecConfig {
+    /// Messages waiting for one actor.
+    pub mailbox_limit: u64 = 1_000,
+    /// Actors this node may know at once, loaded or on their way in or out.
+    pub actor_limit: u64 = 10_000,
+    /// An actor unloads after this long with nothing to do.
+    pub idle_ms: u64 = 300_000,
+    /// The wait before an ownership check with an unknown answer is tried again.
+    pub check_retry_ms: u64 = 250,
+}
+
+/// One message for an actor. `id` names it in the one `Reply` or `Refuse` it gets.
+@derive(Eq, Hash, Show)
+pub struct Message { pub id: u64, pub body: Vec<u8> }
+
+/// A message a handler sends to another actor. It leaves only when the handler's reply may.
+@derive(Eq, Hash, Show)
+pub struct Outgoing { pub to: str, pub body: Vec<u8> }
+
+@derive(Eq, Hash, Show)
+pub enum Outcome {
+    /// The handler's changes are saved, and no crash can undo them.
+    Ok { reply: Vec<u8> },
+    /// The handler failed and left the actor as it was.
+    HandlerError { error: str },
+    /// This node lost the actor. The handler may have run, and its changes may survive.
+    Unknown,
+}
+
+/// Why a message reached no handler, so its sender may safely send it again.
+@derive(Eq, Hash, Show)
+pub enum RefuseReason {
+    /// This node holds no lease.
+    NotServing,
+    MailboxFull,
+    AtCapacity,
+    /// This node lost the actor before the message ran.
+    Fenced,
+    /// Another node owns the actor.
+    Moved { node: u64 },
+    LoadFailed { error: str },
+}
+
+/// What a run does about the actor's wake entry in its own commit.
+@derive(Eq, Hash, Show)
+pub enum EntryEdit { Keep, Clear, Set { key: str } }
+
+/// What the handler slot can run. All but `Message` have no caller waiting.
+@derive(Eq, Hash, Show)
+pub enum Run {
+    Message { message: Message },
+    /// Fire the next due timer, chosen inside the run's transaction.
+    Timer,
+    /// This timer's firing failed: spend a retry and move its deadline (`TimerTable.failed`).
+    Retry { timer: str },
+    /// The current wake entry came too early for the earliest deadline, so store a new one.
+    Reconcile,
+    /// This wake entry may no longer be current. Unless the table names it, let it be retired.
+    Cleanup { entry: str },
+}
+
+/// How a run ended, with its transaction still open unless it is `NothingDue`.
+@derive(Eq, Hash, Show)
+pub enum RunResult {
+    /// `timers` is what the open transaction holds, if this run touched the timer table.
+    Ok { reply: Vec<u8>, sends: Vec<Outgoing>, timers: Option<TimerChange> },
+    /// `timer` names the timer a `Run.Timer` was firing.
+    Failed { error: str, timer: Option<str> },
+    /// A run with no caller found nothing to do and has closed its transaction.
+    NothingDue { timers: TimerChange },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LeaseVerdict { Current, Lost, Unknown }
+
+@derive(Eq, Hash, Show)
+pub enum ExecEvent {
+    /// This process holds a live lease, so it may serve.
+    LeaseReady,
+    /// This process stopped serving. Every actor is fenced.
+    Stopped,
+    /// Time passed. `Execution.next_wakeup_ms` says when the next one is useful.
+    Tick,
+    Deliver { actor: str, message: Message },
+    /// Load this actor because a wake entry names it. It takes no mailbox place.
+    Wake { actor: str },
+    /// Answers `Load`: this node owns the actor at `epoch`, and its database is at `seq`.
+    Loaded { actor: str, work: u64, epoch: u64, seq: u64, timers: TimerChange },
+    LoadFailed { actor: str, work: u64, reason: RefuseReason },
+    /// Answers `Start`.
+    Returned { actor: str, work: u64, result: RunResult },
+    /// Answers `PlanEntry`. With `wait`, the commit waits for `EntryStored`.
+    Planned { actor: str, work: u64, edit: EntryEdit, retire: Vec<str>, wait: bool },
+    EntryStored { actor: str, work: u64 },
+    EntryFailed { actor: str, work: u64 },
+    /// Answers `Commit`. The database is now at `seq`, which is unchanged if the run wrote nothing.
+    Committed { actor: str, work: u64, seq: u64 },
+    CommitFailed { actor: str, work: u64, error: str },
+    /// Answers `Rollback`. The next handler sees the actor as the last commit left it.
+    RolledBack { actor: str, work: u64 },
+    /// Answers `Persist`: the object store holds every frame up to `seq`, written under `epoch`.
+    FrameDurable { actor: str, epoch: u64, seq: u64 },
+    /// Answers `CheckLease`.
+    LeaseChecked { actor: str, epoch: u64, check: u64, verdict: LeaseVerdict },
+    /// This node no longer owns the actor at `epoch`, however it found out.
+    LeaseLost { actor: str, epoch: u64 },
+    /// Answers `Unload`: the actor's state is stored and its database is closed.
+    Unloaded { actor: str, work: u64 },
+    /// Answers `Abort`: the handler is gone, its transaction is closed and its files are free.
+    Aborted { actor: str, work: u64 },
+    /// The earliest deadline has passed. The transaction chooses the timer, so this is a hint.
+    TimerDue { actor: str, epoch: u64 },
+    ReconcileWanted { actor: str, epoch: u64 },
+    CleanupWanted { actor: str, epoch: u64, entry: str },
+}
+
+@derive(Eq, Hash, Show)
+pub enum ExecEffect {
+    /// Claim the actor and restore its database. Answer `Loaded` or `LoadFailed`.
+    Load { actor: str, work: u64 },
+    /// Run this inside one transaction and leave it open. Answer `Returned`.
+    Start { actor: str, epoch: u64, work: u64, run: Run },
+    /// Ask the timer core about the run's wake entry. Answer `Planned`.
+    PlanEntry { actor: str, epoch: u64, work: u64, change: TimerChange, moving: bool },
+    /// Apply `edit` to the timer table and commit. Answer `Committed` or `CommitFailed`.
+    Commit { actor: str, epoch: u64, work: u64, edit: EntryEdit },
+    /// Roll back and rebuild what the handler kept in memory. Answer `RolledBack`.
+    Rollback { actor: str, work: u64 },
+    /// Store every frame up to `seq` in the object store. Answer `FrameDurable`.
+    Persist { actor: str, epoch: u64, seq: u64 },
+    /// Read the owner record now and say whether `epoch` is still current. Answer `LeaseChecked`.
+    CheckLease { actor: str, epoch: u64, check: u64 },
+    Reply { message: u64, outcome: Outcome },
+    Send { from: str, message: Outgoing },
+    Refuse { message: u64, reason: RefuseReason },
+    /// Store the actor's final state and close its database. Answer `Unloaded`.
+    Unload { actor: str, epoch: u64, work: u64 },
+    /// A fence ended this work. Stop it without committing. Answer `Aborted`, whatever it was doing.
+    /// The actor does not load here again until then.
+    Abort { actor: str, work: u64 },
+    // To the timer core.
+    TimersLoaded { actor: str, epoch: u64, change: TimerChange },
+    TimersCommitted { actor: str, epoch: u64, change: TimerChange },
+    /// A run found nothing to do, and this is what the table holds.
+    TimersObserved { actor: str, epoch: u64, change: TimerChange, moving: bool },
+    /// The run rolled back, so no saved state names the entry it stored.
+    EntryAbandoned { actor: str, epoch: u64, work: u64 },
+    TimersUnloaded { actor: str, epoch: u64 },
+    /// These entries passed the gate, so no owner needs them.
+    RetireEntries { entries: Vec<str> },
+    WakeRefused { actor: str },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage { Unloaded, Loading, Ready, Running, Unloading }
+
+/// Where a loaded actor's handler slot is. One value per actor, so one handler at a time.
+@derive(Eq, Hash)
+priv enum State {
+    Unloaded,
+    Loading { work: u64 },
+    Ready,
+    Running { run: Running },
+    Unloading { work: u64 },
+}
+
+@derive(Eq, Hash)
+priv struct Running {
+    work: u64,
+    kind: RunKind,
+    phase: RunPhase,
+}
+
+/// `Run` without the message's body.
+@derive(Eq, Hash)
+priv enum RunKind { Message { id: u64 }, Timer, Retry, Reconcile, Cleanup { entry: str } }
+
+@derive(Eq, Hash)
+priv enum RunPhase {
+    /// The handler runs.
+    Handling,
+    /// The handler returned OK and its transaction is open, waiting for the timer core's plan.
+    Planning { done: Done },
+    /// The commit waits for the bucket to confirm its wake entry.
+    HoldingEntry { done: Done },
+    Committing { done: Done },
+    RollingBack { error: str, timer: Option<str> },
+}
+
+/// What a handler that returned OK leaves for its ticket.
+@derive(Eq, Hash)
+priv struct Done {
+    reply: Vec<u8>,
+    sends: Vec<Outgoing>,
+    timers: Option<TimerChange>,
+    edit: EntryEdit,
+    retire: Vec<str>,
+}
+
+/// Everything one finished run may show the outside world, held behind the gate.
+@derive(Eq, Hash)
+priv struct Ticket {
+    /// The commit this stands on. A failed handler's error stands on the last one before it,
+    /// because the text of an error can reveal state.
+    seq: u64,
+    message: Option<u64>,
+    outcome: Outcome,
+    sends: Vec<Outgoing>,
+    retire: Vec<str>,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Check {
+    None,
+    /// A check is out for the first `covers` tickets. A frame that became durable after it began
+    /// waits for the next one.
+    Out { check: u64, covers: u64 },
+    RetryAt { at_ms: u64 },
+}
+
+@derive(Eq, Hash)
+priv struct Slot {
+    actor: str,
+    state: State,
+    /// Oldest first.
+    mailbox: Vec<Message>,
+    /// A wake wants this actor loaded, with no message to do it.
+    woken: bool,
+    /// Work a fence ended that may still be running. The actor cannot load beside it.
+    aborting: Vec<u64>,
+    /// The activation. It means nothing while the actor is `Unloaded` or `Loading`.
+    active: Active,
+}
+
+/// What belongs to one activation and ends with it.
+@derive(Eq, Hash)
+priv struct Active {
+    epoch: u64,
+    /// The last commit in the local database, and the last one the object store holds.
+    committed: u64,
+    durable: u64,
+    /// Finished runs behind the gate, oldest first, so their `seq` never falls.
+    tickets: Vec<Ticket>,
+    check: Check,
+    idle_since_ms: u64,
+    timer_due: bool,
+    retry: Option<str>,
+    reconcile: bool,
+    cleanups: Vec<str>,
+    /// Whether a timer had the last turn, for the turns between messages and due timers.
+    timer_ran_last: bool,
+}
+
+@derive(Eq, Hash)
+pub struct Execution {
+    priv config: ExecConfig,
+    priv serving: bool,
+    /// Sorted by actor.
+    priv slots: Vec<Slot>,
+    /// Names the next piece of work or check. Never reused, so a late answer matches nothing.
+    priv next_id: u64,
+}
+
+pub fn Execution.new(move config: ExecConfig) -> Execution {
+    Execution { config, serving: false, slots: [], next_id: 1 }
+}
+
+pub fn Execution.stage(e: Execution, actor: str) -> Stage {
+    let .Some(i) = Execution.find(e, actor) else { return .Unloaded }
+    match e.slots[i].state {
+        .Unloaded => .Unloaded,
+        .Loading { .. } => .Loading,
+        .Ready => .Ready,
+        .Running { .. } => .Running,
+        .Unloading { .. } => .Unloading,
+    }
+}
+
+/// The epoch this node holds the actor at, if it is loaded.
+pub fn Execution.epoch(e: Execution, actor: str) -> Option<u64> {
+    let .Some(i) = Execution.find(e, actor) else { return .None }
+    if e.slots[i].is_active() { .Some(e.slots[i].active.epoch) } else { .None }
+}
+
+/// Messages waiting for this actor's handler slot.
+pub fn Execution.waiting(e: Execution, actor: str) -> u64 {
+    let .Some(i) = Execution.find(e, actor) else { return 0 }
+    e.slots[i].mailbox.len()
+}
+
+/// Finished runs whose replies wait behind the gate.
+pub fn Execution.held(e: Execution, actor: str) -> u64 {
+    let .Some(i) = Execution.find(e, actor) else { return 0 }
+    e.slots[i].active.tickets.len()
+}
+
+/// The time of the next `Tick` that has something to do.
+pub fn Execution.next_wakeup_ms(e: Execution) -> Option<u64> {
+    let next: Option<u64> = .None
+    for s in e.slots {
+        if s.active.check is .RetryAt { at_ms } { next = earlier(next, at_ms) }
+        if s.is_idle() { next = earlier(next, s.active.idle_since_ms + e.config.idle_ms) }
+    }
+    next
+}
+
+priv fn earlier(a: Option<u64>, b: u64) -> Option<u64> {
+    if a is .Some(t) && t < b { .Some(t) } else { .Some(b) }
+}
+
+/// Take one event at this time and return what to do about it, in order.
+pub fn Execution.step(mut e: Execution, now_ms: u64, move event: ExecEvent) -> Vec<ExecEffect> {
+    let out: Vec<ExecEffect> = []
+    match move event {
+        .LeaseReady => { e.serving = true },
+        .Stopped => {
+            e.serving = false
+            for s in mut e.slots { fence(mut s, .NotServing, mut out) }
+            e.slots.retain { s => !s.is_done() }
+        },
+        .Tick => {
+            for s in mut e.slots { tick(mut s, e.config, now_ms, mut e.next_id, mut out) }
+        },
+        .Deliver { actor, message } => Execution.deliver(mut e, now_ms, move actor, move message, mut out),
+        .Wake { actor } => Execution.wake(mut e, move actor, mut out),
+        .Loaded { actor, work, epoch, seq, timers } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            loaded(mut e.slots[i], now_ms, work, epoch, seq, move timers, mut e.next_id, mut out)
+        },
+        .LoadFailed { actor, work, reason } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            if !(e.slots[i].state is .Loading { work: w } && w == work) { return out }
+            e.slots[i].state = .Unloaded
+            turn_away(mut e.slots[i], reason, mut out)
+            Execution.settle(mut e, i, mut out)
+        },
+        .Returned { actor, work, result } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            returned(mut e.slots[i], now_ms, work, move result, mut e.next_id, mut out)
+        },
+        .Planned { actor, work, edit, retire, wait } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            planned(mut e.slots[i], work, move edit, move retire, wait, mut out)
+        },
+        .EntryStored { actor, work } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            entry_answered(mut e.slots[i], work, true, mut out)
+        },
+        .EntryFailed { actor, work } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            entry_answered(mut e.slots[i], work, false, mut out)
+        },
+        .Committed { actor, work, seq } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            committed(mut e.slots[i], now_ms, work, seq, mut e.next_id, mut out)
+        },
+        .CommitFailed { actor, work, error } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            commit_failed(mut e.slots[i], work, move error, mut out)
+        },
+        .RolledBack { actor, work } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            rolled_back(mut e.slots[i], now_ms, work, mut e.next_id, mut out)
+        },
+        .FrameDurable { actor, epoch, seq } => {
+            let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
+            e.slots[i].active.durable = std.num.max(e.slots[i].active.durable, seq)
+            start_check(mut e.slots[i], mut e.next_id, mut out)
+        },
+        .LeaseChecked { actor, epoch, check, verdict } => {
+            let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
+            let .Out { check: current, covers } = e.slots[i].active.check else { return out }
+            if check != current { return out }
+            match verdict {
+                .Current => {
+                    release(mut e.slots[i], now_ms, covers, mut out)
+                    e.slots[i].active.check = .None
+                    start_check(mut e.slots[i], mut e.next_id, mut out)
+                },
+                .Unknown => { e.slots[i].active.check = .RetryAt { at_ms: now_ms + e.config.check_retry_ms } },
+                .Lost => Execution.lose(mut e, i, mut out),
+            }
+        },
+        .LeaseLost { actor, epoch } => {
+            let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
+            Execution.lose(mut e, i, mut out)
+        },
+        .Unloaded { actor, work } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            if !(e.slots[i].state is .Unloading { work: w } && w == work) { return out }
+            out.push(.TimersUnloaded { actor, epoch: e.slots[i].active.epoch })
+            e.slots[i].state = .Unloaded
+            e.slots[i].active = Active.blank()
+            Execution.settle(mut e, i, mut out)
+        },
+        .Aborted { actor, work } => {
+            let .Some(i) = Execution.find(e, actor) else { return out }
+            aborted(mut e.slots[i], work)
+            Execution.settle(mut e, i, mut out)
+        },
+        .TimerDue { actor, epoch } => {
+            let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
+            e.slots[i].active.timer_due = true
+            start_next(mut e.slots[i], mut e.next_id, mut out)
+        },
+        .ReconcileWanted { actor, epoch } => {
+            let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
+            e.slots[i].active.reconcile = true
+            start_next(mut e.slots[i], mut e.next_id, mut out)
+        },
+        .CleanupWanted { actor, epoch, entry } => {
+            let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
+            if !e.slots[i].active.cleanups.contains(entry) { e.slots[i].active.cleanups.push(entry) }
+            start_next(mut e.slots[i], mut e.next_id, mut out)
+        },
+    }
+    out
+}
+
+// ---- Finding an actor ----
+
+/// Where this actor's slot is, or where it would go.
+priv fn Execution.position(e: Execution, actor: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = e.slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if e.slots[mid].actor < actor { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Execution.find(e: Execution, actor: str) -> Option<u64> {
+    let i = Execution.position(e, actor)
+    if i < e.slots.len() && e.slots[i].actor == actor { .Some(i) } else { .None }
+}
+
+/// The slot of an actor loaded at exactly this epoch. News of any other epoch is stale.
+priv fn Execution.find_active(e: Execution, actor: str, epoch: u64) -> Option<u64> {
+    let i = Execution.find(e, actor)?
+    if e.slots[i].is_active() && e.slots[i].active.epoch == epoch { .Some(i) } else { .None }
+}
+
+priv fn Slot.is_active(s: Slot) -> bool { s.state is .Ready | .Running { .. } | .Unloading { .. } }
+
+/// Loaded, with nothing running, waiting or held, so it may unload.
+priv fn Slot.is_idle(s: Slot) -> bool {
+    s.state is .Ready && s.mailbox.is_empty() && s.active.tickets.is_empty()
+        && !s.active.timer_due && s.active.retry.is_none()
+        && !s.active.reconcile && s.active.cleanups.is_empty()
+}
+
+/// Nothing is left to remember about this actor.
+priv fn Slot.is_done(s: Slot) -> bool {
+    s.state is .Unloaded && s.mailbox.is_empty() && !s.woken && s.aborting.is_empty()
+}
+
+priv fn Active.blank() -> Active {
+    Active {
+        epoch: 0,
+        committed: 0,
+        durable: 0,
+        tickets: [],
+        check: .None,
+        idle_since_ms: 0,
+        timer_due: false,
+        retry: .None,
+        reconcile: false,
+        cleanups: [],
+        timer_ran_last: false,
+    }
+}
+
+/// Insert at `i`, which must be at most the length.
+priv fn insert_at<T>(mut v: Vec<T>, i: u64, move x: T) {
+    let inserted = (try v.insert(i, move x)).is_ok()
+    assert inserted
+}
+
+/// The next id, never given out again.
+priv fn take_id(mut next_id: u64) -> u64 {
+    let id = next_id
+    next_id += 1
+    id
+}
+
+// ---- Loading ----
+
+priv fn Execution.deliver(mut e: Execution, now_ms: u64, move actor: str, move message: Message, mut out: Vec<ExecEffect>) {
+    if !e.serving {
+        out.push(.Refuse { message: message.id, reason: .NotServing })
+        return
+    }
+    let .Some(i) = Execution.slot_for(mut e, move actor) else {
+        out.push(.Refuse { message: message.id, reason: .AtCapacity })
+        return
+    }
+    if e.slots[i].mailbox.len() >= e.config.mailbox_limit {
+        out.push(.Refuse { message: message.id, reason: .MailboxFull })
+        Execution.settle(mut e, i, mut out)
+        return
+    }
+    e.slots[i].mailbox.push(message)
+    e.slots[i].active.idle_since_ms = now_ms
+    if e.slots[i].state is .Unloaded {
+        Execution.settle(mut e, i, mut out)
+    } else {
+        start_next(mut e.slots[i], mut e.next_id, mut out)
+    }
+}
+
+priv fn Execution.wake(mut e: Execution, move actor: str, mut out: Vec<ExecEffect>) {
+    if !e.serving {
+        out.push(.WakeRefused { actor })
+        return
+    }
+    let refused: str = actor.clone()
+    let .Some(i) = Execution.slot_for(mut e, move actor) else {
+        out.push(.WakeRefused { actor: refused })
+        return
+    }
+    // A loaded actor is awake. One on its way out loads again once it has left.
+    if e.slots[i].state is .Ready | .Running { .. } { return }
+    e.slots[i].woken = true
+    Execution.settle(mut e, i, mut out)
+}
+
+/// This actor's slot, made if there is room for one more.
+priv fn Execution.slot_for(mut e: Execution, move actor: str) -> Option<u64> {
+    let i = Execution.position(e, actor)
+    if i < e.slots.len() && e.slots[i].actor == actor { return .Some(i) }
+    if e.slots.len() >= e.config.actor_limit { return .None }
+    let slot = Slot { actor, state: .Unloaded, mailbox: [], woken: false, aborting: [], active: Active.blank() }
+    insert_at(mut e.slots, i, move slot)
+    .Some(i)
+}
+
+/// Load an unloaded actor that something waits for, or forget one that nothing does.
+priv fn Execution.settle(mut e: Execution, i: u64, mut out: Vec<ExecEffect>) {
+    if e.slots[i].is_done() {
+        let _ = e.slots.try_remove(i)
+        return
+    }
+    let wanted = e.slots[i].woken || !e.slots[i].mailbox.is_empty()
+    if e.slots[i].state is .Unloaded && wanted && e.slots[i].aborting.is_empty() {
+        let work = take_id(mut e.next_id)
+        e.slots[i].state = .Loading { work }
+        out.push(.Load { actor: e.slots[i].actor.clone(), work })
+    }
+}
+
+priv fn loaded(mut s: Slot, now_ms: u64, work: u64, epoch: u64, seq: u64, move timers: TimerChange, mut next_id: u64, mut out: Vec<ExecEffect>) {
+    if !(s.state is .Loading { work: w } && w == work) { return }
+    s.state = .Ready
+    s.woken = false
+    // A restored database holds only what the object store does.
+    s.active = Active { epoch, committed: seq, durable: seq, idle_since_ms: now_ms, ..Active.blank() }
+    out.push(.TimersLoaded { actor: s.actor.clone(), epoch, change: timers })
+    start_next(mut s, mut next_id, mut out)
+}
+
+// ---- Running ----
+
+/// Give the handler slot to whatever goes next, if it is free. A retry goes ahead of everything,
+/// and the wake entry's upkeep goes next. After those, a message and a due timer take turns.
+priv fn start_next(mut s: Slot, mut next_id: u64, mut out: Vec<ExecEffect>) {
+    if !(s.state is .Ready) { return }
+    let timer_turn = s.active.timer_due && (s.mailbox.is_empty() || !s.active.timer_ran_last)
+    let run: Run = if s.active.retry.take() is .Some(timer) {
+        .Retry { timer }
+    } else if s.active.reconcile {
+        s.active.reconcile = false
+        .Reconcile
+    } else if s.active.cleanups.try_remove(0) is .Some(entry) {
+        .Cleanup { entry }
+    } else if timer_turn {
+        s.active.timer_due = false
+        s.active.timer_ran_last = true
+        .Timer
+    } else if s.mailbox.try_remove(0) is .Some(message) {
+        s.active.timer_ran_last = false
+        .Message { message }
+    } else {
+        return
+    }
+    let kind: RunKind = match run {
+        .Message { message } => .Message { id: message.id },
+        .Timer => .Timer,
+        .Retry { .. } => .Retry,
+        .Reconcile => .Reconcile,
+        .Cleanup { entry } => .Cleanup { entry: entry.clone() },
+    }
+    let work = take_id(mut next_id)
+    s.state = .Running(Running { work, kind, phase: .Handling })
+    out.push(.Start { actor: s.actor.clone(), epoch: s.active.epoch, work, run })
+}
+
+/// Take the run out of its slot if it is this work, for the caller to put back or finish.
+priv fn take_run(mut s: Slot, work: u64) -> Option<Running> {
+    if !(s.state is .Running { run } && run.work == work) { return .None }
+    match std.mem.replace(mut s.state, .Ready) {
+        .Running { run } => .Some(run),
+        _ => .None,
+    }
+}
+
+priv fn returned(mut s: Slot, now_ms: u64, work: u64, move result: RunResult, mut next_id: u64, mut out: Vec<ExecEffect>) {
+    let .Some(run) = take_run(mut s, work) else { return }
+    if !(run.phase is .Handling) {
+        s.state = .Running(run)
+        return
+    }
+    match move result {
+        .Ok { reply, sends, timers } => {
+            let retire: Vec<str> = []
+            if run.kind is .Cleanup { entry } { retire.push(entry.clone()) }
+            let done = Done { reply, sends, timers: timers.clone(), edit: .Keep, retire }
+            let moving = run.kind is .Reconcile
+            let actor: str = s.actor.clone()
+            let epoch = s.active.epoch
+            if timers is .Some(change) {
+                run.phase = .Planning { done }
+                out.push(.PlanEntry { actor, epoch, work, change: change.clone(), moving })
+            } else {
+                run.phase = .Committing { done }
+                out.push(.Commit { actor, epoch, work, edit: .Keep })
+            }
+            s.state = .Running(run)
+        },
+        .Failed { error, timer } => roll_back(mut s, move run, move error, move timer, mut out),
+        .NothingDue { timers } => {
+            let moving = run.kind is .Reconcile
+            s.active.idle_since_ms = now_ms
+            out.push(.TimersObserved { actor: s.actor.clone(), epoch: s.active.epoch, change: timers, moving })
+            start_next(mut s, mut next_id, mut out)
+        },
+    }
+}
+
+priv fn roll_back(mut s: Slot, move run: Running, move error: str, move timer: Option<str>, mut out: Vec<ExecEffect>) {
+    out.push(.Rollback { actor: s.actor.clone(), work: run.work })
+    run.phase = .RollingBack { error, timer }
+    s.state = .Running(run)
+}
+
+priv fn planned(mut s: Slot, work: u64, move edit: EntryEdit, move retire: Vec<str>, wait: bool, mut out: Vec<ExecEffect>) {
+    let .Some(run) = take_run(mut s, work) else { return }
+    run.phase = match std.mem.replace(mut run.phase, .Handling) {
+        .Planning { done } => {
+            let next: Done = move done
+            next.retire.append_move(move retire)
+            next.edit = edit
+            if wait {
+                .HoldingEntry { done: next }
+            } else {
+                out.push(.Commit { actor: s.actor.clone(), epoch: s.active.epoch, work, edit: next.edit.clone() })
+                .Committing { done: next }
+            }
+        },
+        other => other,
+    }
+    s.state = .Running(run)
+}
+
+/// The bucket confirmed the entry a commit waits for, or gave up on it.
+priv fn entry_answered(mut s: Slot, work: u64, stored: bool, mut out: Vec<ExecEffect>) {
+    let .Some(run) = take_run(mut s, work) else { return }
+    if !stored {
+        // A plan can fail before it names an entry, when the timer core no longer knows the actor.
+        if run.phase is .Planning { .. } | .HoldingEntry { .. } {
+            roll_back(mut s, move run, "the wake entry could not be stored", .None, mut out)
+        } else {
+            s.state = .Running(run)
+        }
+        return
+    }
+    run.phase = match std.mem.replace(mut run.phase, .Handling) {
+        .HoldingEntry { done } => {
+            out.push(.Commit { actor: s.actor.clone(), epoch: s.active.epoch, work, edit: done.edit.clone() })
+            .Committing { done }
+        },
+        other => other,
+    }
+    s.state = .Running(run)
+}
+
+priv fn committed(mut s: Slot, now_ms: u64, work: u64, seq: u64, mut next_id: u64, mut out: Vec<ExecEffect>) {
+    let .Some(run) = take_run(mut s, work) else { return }
+    let Running { kind, phase, .. } = move run
+    let Done { reply, sends, timers, edit, retire } = match move phase {
+        .Committing { done } => done,
+        other => {
+            s.state = .Running(Running { work, kind, phase: other })
+            return
+        },
+    }
+    s.active.committed = seq
+    s.active.idle_since_ms = now_ms
+    if timers is .Some(change) {
+        let current: Option<str> = match move edit {
+            .Keep => change.current.clone(),
+            .Clear => .None,
+            .Set { key } => .Some(key),
+        }
+        let saved = TimerChange { earliest_ms: change.earliest_ms, current }
+        // The next run starts in this step, so the turn rule has to see this deadline now.
+        if saved.earliest_ms is .Some(at) && at <= now_ms { s.active.timer_due = true }
+        out.push(.TimersCommitted { actor: s.actor.clone(), epoch: s.active.epoch, change: saved })
+    }
+    if seq > s.active.durable {
+        out.push(.Persist { actor: s.actor.clone(), epoch: s.active.epoch, seq })
+    }
+    let message: Option<u64> = if kind is .Message { id } { .Some(id) } else { .None }
+    s.active.tickets.push(Ticket { seq, message, outcome: .Ok { reply }, sends, retire })
+    start_check(mut s, mut next_id, mut out)
+    start_next(mut s, mut next_id, mut out)
+}
+
+priv fn commit_failed(mut s: Slot, work: u64, move error: str, mut out: Vec<ExecEffect>) {
+    let .Some(run) = take_run(mut s, work) else { return }
+    if run.phase is .Committing { .. } {
+        roll_back(mut s, move run, move error, .None, mut out)
+    } else {
+        s.state = .Running(run)
+    }
+}
+
+priv fn rolled_back(mut s: Slot, now_ms: u64, work: u64, mut next_id: u64, mut out: Vec<ExecEffect>) {
+    let .Some(run) = take_run(mut s, work) else { return }
+    let Running { kind, phase, .. } = move run
+    let (error, timer) = match move phase {
+        .RollingBack { error, timer } => (error, timer),
+        other => {
+            s.state = .Running(Running { work, kind, phase: other })
+            return
+        },
+    }
+    s.active.idle_since_ms = now_ms
+    out.push(.EntryAbandoned { actor: s.actor.clone(), epoch: s.active.epoch, work })
+    if kind is .Message { id } {
+        s.active.tickets.push(Ticket {
+            seq: s.active.committed,
+            message: .Some(id),
+            outcome: .HandlerError { error },
+            sends: [],
+            retire: [],
+        })
+        start_check(mut s, mut next_id, mut out)
+    } else {
+        // Nobody waits on a timer's error. Its retry run goes next.
+        s.active.retry = timer
+    }
+    start_next(mut s, mut next_id, mut out)
+}
+
+// ---- The reply gate ----
+
+/// Begin an ownership check for every ticket whose commit is durable. One check at a time: its
+/// answer frees only the tickets that were durable when it began.
+priv fn start_check(mut s: Slot, mut next_id: u64, mut out: Vec<ExecEffect>) {
+    if !(s.active.check is .None) { return }
+    let covers: u64 = 0
+    while covers < s.active.tickets.len() && s.active.tickets[covers].seq <= s.active.durable { covers += 1 }
+    if covers == 0 { return }
+    let check = take_id(mut next_id)
+    s.active.check = .Out { check, covers }
+    out.push(.CheckLease { actor: s.actor.clone(), epoch: s.active.epoch, check })
+}
+
+/// Let the oldest `count` tickets leave, in the order their runs finished.
+priv fn release(mut s: Slot, now_ms: u64, count: u64, mut out: Vec<ExecEffect>) {
+    s.active.idle_since_ms = now_ms
+    for _ in 0..count {
+        let .Some(ticket) = s.active.tickets.try_remove(0) else { return }
+        let Ticket { message, outcome, sends, retire, .. } = move ticket
+        // A caller that has the reply can rely on the sends having left.
+        for m in move sends { out.push(.Send { from: s.actor.clone(), message: m }) }
+        if message is .Some(id) { out.push(.Reply { message: id, outcome }) }
+        if !retire.is_empty() { out.push(.RetireEntries { entries: retire }) }
+    }
+}
+
+// ---- Leaving ----
+
+priv fn tick(mut s: Slot, config: ExecConfig, now_ms: u64, mut next_id: u64, mut out: Vec<ExecEffect>) {
+    if s.active.check is .RetryAt { at_ms } && at_ms <= now_ms {
+        s.active.check = .None
+        start_check(mut s, mut next_id, mut out)
+    }
+    if s.is_idle() && s.active.idle_since_ms + config.idle_ms <= now_ms {
+        let work = take_id(mut next_id)
+        s.state = .Unloading { work }
+        out.push(.Unload { actor: s.actor.clone(), epoch: s.active.epoch, work })
+    }
+}
+
+priv fn Execution.lose(mut e: Execution, i: u64, mut out: Vec<ExecEffect>) {
+    fence(mut e.slots[i], .Fenced, mut out)
+    Execution.settle(mut e, i, mut out)
+}
+
+/// This node lost the actor. Held replies and the running message may or may not have taken effect,
+/// so their outcome is unknown. Waiting messages reached no handler, so they are refused. Whatever
+/// still runs is aborted, and the actor does not load here again until it has ended.
+priv fn fence(mut s: Slot, reason: RefuseReason, mut out: Vec<ExecEffect>) {
+    let was_active = s.is_active()
+    let ended = std.mem.replace(mut s.active, Active.blank())
+    for t in ended.tickets {
+        if t.message is .Some(id) { out.push(.Reply { message: id, outcome: .Unknown }) }
+    }
+    match std.mem.replace(mut s.state, .Unloaded) {
+        .Unloaded | .Ready => {},
+        .Loading { work } | .Unloading { work } => abort(mut s, work, mut out),
+        .Running { run } => {
+            if run.kind is .Message { id } { out.push(.Reply { message: id, outcome: .Unknown }) }
+            abort(mut s, run.work, mut out)
+            // Its commit was never asked for, so no saved state names its entry.
+            if run.phase is .Planning { .. } | .HoldingEntry { .. } {
+                out.push(.EntryAbandoned { actor: s.actor.clone(), epoch: ended.epoch, work: run.work })
+            }
+        },
+    }
+    if was_active { out.push(.TimersUnloaded { actor: s.actor.clone(), epoch: ended.epoch }) }
+    turn_away(mut s, reason, mut out)
+}
+
+priv fn abort(mut s: Slot, work: u64, mut out: Vec<ExecEffect>) {
+    s.aborting.push(work)
+    out.push(.Abort { actor: s.actor.clone(), work })
+}
+
+priv fn aborted(mut s: Slot, work: u64) { s.aborting.retain { w => w != work } }
+
+/// Refuse everything that waits for this actor to load.
+priv fn turn_away(mut s: Slot, reason: RefuseReason, mut out: Vec<ExecEffect>) {
+    for m in s.mailbox { out.push(.Refuse { message: m.id, reason: reason.clone() }) }
+    s.mailbox.clear()
+    if s.woken { out.push(.WakeRefused { actor: s.actor.clone() }) }
+    s.woken = false
+}

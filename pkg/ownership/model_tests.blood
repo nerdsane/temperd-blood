@@ -1,0 +1,739 @@
+/// Model checks of the real state machine, not of a copy: every state holds whole `Ownership`
+/// values and a real `MemStore`, and every action runs `step` or `MemStore.apply`.
+///
+/// Around them the model puts everything the core must survive. Requests reach the store late, in
+/// any order or never. Answers come late or get lost, and a node gives a request up as `Unknown`
+/// while it may still land. Nodes stall for any time, restart, and have clocks that disagree.
+namespace ownership
+
+/// One planted bug, for showing that the checks can fail.
+@derive(Copy, Eq)
+priv enum Bug {
+    None,
+    /// The store writes whatever it is sent.
+    ConditionsIgnored,
+    /// Clocks differ by more than `Timing.skew_ms` says.
+    SkewUnderstated,
+    /// A write with an unknown outcome counts as done.
+    UnknownReadAsOk,
+    /// The caller goes by the last `Acquired` or `Fenced`, and does not ask `authority`.
+    EventsTrusted,
+    /// A release deletes the record, and the epochs in it.
+    ReleaseDeletes,
+}
+
+/// What a run may contain.
+priv struct Leases {
+    timing: Timing,
+    nodes: u64,
+    /// How many of them have a clock that runs `skew_ms` ahead of the others.
+    ahead: u64,
+    actors: Vec<ActorId>,
+    /// Reads one claim or release may make, at most `READS`.
+    reads: u64,
+    /// Writes a node has given up on that may still land, at once. One more than this is lost.
+    late: u64,
+    /// Let every timer and timeout come at any moment, however early. That covers every choice of
+    /// `renew_before_ms`, `request_ms` and `retry_ms`, and more.
+    hasty: bool,
+    /// Keep only what can matter of each world (see `World.normal`), so that runs of any length
+    /// have finitely many states.
+    normal: bool,
+    /// Worlds to start from, in place of a fresh one.
+    from_worlds: Vec<World> = [],
+    bug: Bug = .None,
+}
+
+/// What the network carries for one request.
+@derive(Eq, Hash)
+priv enum Cargo {
+    /// The request may still reach the store.
+    Sent(StoreOp),
+    /// The answer is on its way back.
+    Answered(StoreResp),
+}
+
+@derive(Eq, Hash)
+priv struct Message {
+    id: RequestId,
+    cargo: Cargo,
+}
+
+@derive(Eq, Hash)
+priv struct Node {
+    own: Ownership,
+    /// How far its clock runs ahead of true time.
+    ahead: u64,
+    /// For each actor, the epoch its effects last said it owns, or zero.
+    told: Vec<u64>,
+}
+
+@derive(Eq, Hash)
+priv struct World {
+    time: u64,
+    nodes: Vec<Node>,
+    store: MemStore,
+    /// Sorted by request, so that worlds differing only in sending order are one state.
+    net: Vec<Message>,
+    /// For each actor, the highest epoch acquired.
+    granted: Vec<u64>,
+    /// A rule an action broke while it ran.
+    broken: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Tick,
+    Acquire { node: u64, actor: u64 },
+    Release { node: u64, actor: u64 },
+    Timer { node: u64 },
+    /// The store carries out a request.
+    Apply { msg: u64 },
+    /// The answer arrives.
+    Deliver { msg: u64 },
+    /// Only for `Bug.UnknownReadAsOk`: the node is told that a write it waits for is done.
+    Mislead { msg: u64 },
+    /// A write nobody waits for is lost for good.
+    Drop { msg: u64 },
+    /// The node dies and starts again with nothing but a new boot number.
+    Restart { node: u64 },
+}
+
+/// A node with nothing but its name. Skips the check in `Ownership.new`, which would keep the lease
+/// from being as short as the model wants it.
+priv fn Leases.boot(m: Leases, node: NodeId) -> Ownership {
+    Ownership { port: Port { node, timing: m.timing, clock: 0, seq: 0 }, slots: [] }
+}
+
+priv fn World.clock(w: World, node: u64) -> u64 { w.time + w.nodes[node].ahead }
+
+/// Whether `node` acts as the owner of actor `a`, and under which epoch.
+priv fn Leases.acts_as(m: Leases, w: World, node: u64, a: u64) -> Option<Epoch> {
+    if m.bug == .EventsTrusted {
+        let n: u64 = w.nodes[node].told[a]
+        return if n == 0 { .None } else { .Some(Epoch { n }) }
+    }
+    Ownership.authority(w.nodes[node].own, m.actors[a], World.clock(w, node))
+}
+
+priv fn World.goal(w: World, node: u64, actor: ActorId) -> Option<Goal> {
+    for s in w.nodes[node].own.slots {
+        if s.actor == actor { return .Some(s.goal) }
+    }
+    .None
+}
+
+priv fn World.break_rule(mut w: World, rule: str) {
+    if w.broken.is_none() { w.broken = .Some(rule.clone()) }
+}
+
+priv fn World.lease(w: World, actor: ActorId) -> Option<Lease> {
+    let .Some(object) = w.store.peek(lease_key(actor)) else { return .None }
+    let lease: Result<Lease, BadLease> = try Lease.decode(object.body)
+    lease.ok()
+}
+
+/// Give `node` an event, put what it sends on the network, and check what it says.
+priv fn Leases.feed(m: Leases, mut w: World, node: u64, event: Event) {
+    let now: u64 = World.clock(w, node)
+    let effects: Vec<Effect> = step(mut w.nodes[node].own, now, event)
+    for i in 0..w.nodes[node].own.slots.len() {
+        w.nodes[node].own.slots[i].reads = std.num.min(w.nodes[node].own.slots[i].reads, m.reads)
+        if m.hasty { w.nodes[node].own.slots[i].wait = Wait.hasty(w.nodes[node].own.slots[i].wait) }
+    }
+    for e in effects {
+        match e {
+            .Store { id, op } => World.post(mut w, id, op),
+            .Acquired { actor, epoch, .. } => {
+                let a: u64 = Leases.index(m, actor)
+                if w.nodes[node].told[a] != 0 { World.break_rule(mut w, "acquired twice") }
+                if epoch.n <= w.granted[a] { World.break_rule(mut w, "epoch reused") }
+                w.nodes[node].told[a] = epoch.n
+                w.granted[a] = epoch.n
+            },
+            .Renewed { actor, epoch, .. } => {
+                if w.nodes[node].told[Leases.index(m, actor)] != epoch.n { World.break_rule(mut w, "renewed unowned") }
+            },
+            .Fenced { actor, epoch, .. } => {
+                let a: u64 = Leases.index(m, actor)
+                if w.nodes[node].told[a] != epoch.n { World.break_rule(mut w, "fenced unowned") }
+                w.nodes[node].told[a] = 0
+            },
+            .Denied { .. } | .Released { .. } => {},
+        }
+    }
+}
+
+priv fn Leases.index(m: Leases, actor: ActorId) -> u64 {
+    for a in 0..m.actors.len() {
+        if m.actors[a] == actor { return a }
+    }
+    m.actors.len()
+}
+
+/// True time at the start of a run, and always in a normal world. High enough to subtract from.
+priv const START: u64 = 100
+
+/// An epoch that no lease has.
+priv const NOWHERE: Epoch = Epoch { n: std.u64.MAX }
+
+/// Any run of a node that has ended.
+priv const GONE: NodeId = NodeId { node: 0, boot: 0 }
+
+/// Clear out what no longer matters to anyone.
+///
+/// - A lapsed owner is fenced before it looks at anything, so what it was doing is nothing.
+/// - Only an owner has an expiry, and only a claim or release counts its reads.
+/// - An answer becomes the simplest one with the same effect: see `Slot.simpler`.
+/// - An epoch asked for that has been reached, and that no record or request carries, can never be
+///   found. It becomes `NOWHERE`.
+priv fn World.clear(mut w: World) {
+    let unsure: Vec<(u64, u64)> = []
+    for n in 0..w.nodes.len() {
+        let me: NodeId = w.nodes[n].own.node()
+        let clock: u64 = World.clock(w, n)
+        for k in 0..w.nodes[n].own.slots.len() {
+            let s: Slot = w.nodes[n].own.slots[k].clone()
+            if s.goal == .Hold { s.reads = 0 } else { s.expires_ms = 0 }
+            if Slot.over(s, clock) {
+                s.wait = .Until { at_ms: 0 }
+                s.etag = .None
+            }
+            let refused: bool = false
+            for i in 0..w.net.len() {
+                if w.net[i].id.node != me || w.net[i].id.actor != s.actor || Wait.seq(s.wait) != .Some(w.net[i].id.seq) { continue }
+                if w.net[i].cargo is .Answered(resp) {
+                    refused = resp == .PreconditionFailed
+                    let simpler: StoreResp = Slot.simpler(s, me, clock, resp)
+                    w.net[i].cargo = .Answered(simpler)
+                }
+            }
+            if s.wait is .Write { seq, due_ms, .. } && (refused || s.goal == .Release) {
+                s.wait = .Write { seq, due_ms, expires_ms: 0 }
+            }
+            // While a write may still be granted, its epoch is the grant's.
+            let asking: bool = s.wait is .Write { .. } && !refused
+            if s.goal != .Hold && s.epoch.n != 0 && !asking { unsure.push((n, k)) }
+            w.nodes[n].own.slots[k] = s
+        }
+    }
+    // Only now is every answer as simple as it gets.
+    for (n, k) in unsure {
+        let actor: ActorId = w.nodes[n].own.slots[k].actor.clone()
+        let epoch: Epoch = w.nodes[n].own.slots[k].epoch
+        let past: bool = World.lease(w, actor) is .Some(l) && epoch <= l.epoch
+        if past && !World.carries(w, actor, epoch) { w.nodes[n].own.slots[k].epoch = NOWHERE }
+    }
+}
+
+/// The simplest answer that makes `s` do what `resp` would, now or later.
+priv fn Slot.simpler(s: Slot, me: NodeId, clock: u64, resp: StoreResp) -> StoreResp {
+    if s.wait is .Write { .. } { return resp.clone() }
+    let .Ok { etag, body } = resp else { return resp.clone() }
+    let read: Result<Lease, BadLease> = try Lease.decode(body)
+    let .Some(l) = read.ok() else { return resp.clone() }
+    if l.epoch == s.epoch && l.status == .Held && (s.goal != .Claim || clock < l.expires_ms) { return resp.clone() }
+    // An owner or a release that does not find its grant looks no further.
+    if s.goal != .Claim { return .NotFound }
+    // A claim sees only whether the lease is free, or when it will be.
+    if l.holder == me { l.status = .Released }
+    l.holder = GONE
+    .Ok { etag: etag.clone(), body: l.encode() }
+}
+
+/// Whether the store or a message holds a lease of `actor` under `epoch`, for any node: telling
+/// nodes apart is the core's job. A released lease does not count. Finding that ends a release just
+/// as finding nothing does.
+priv fn World.carries(w: World, actor: ActorId, epoch: Epoch) -> bool {
+    if World.lease(w, actor) is .Some(l) && Lease.grants(l, actor, epoch) { return true }
+    for msg in w.net {
+        let read: Result<Lease, BadLease> = match msg.cargo {
+            .Sent(.PutIfAbsent { body, .. }) | .Sent(.PutIfMatch { body, .. }) | .Answered(.Ok { body, .. }) => try Lease.decode(body),
+            .Sent { .. } | .Answered { .. } => .Err(.Length),
+        }
+        if read is .Ok(l) && Lease.grants(l, actor, epoch) { return true }
+    }
+    false
+}
+
+priv fn Lease.grants(l: Lease, actor: ActorId, epoch: Epoch) -> bool {
+    l.status == .Held && l.actor == actor && l.epoch == epoch
+}
+
+/// Replace every value by the simplest one the core cannot tell from it.
+///
+/// - Times shift so that it is `START` now. The core only compares times and adds to them. A time
+///   that every clock has passed for good, allowance included, is as good as any other such time.
+/// - The stored lease's epoch becomes 3. The epoch before it becomes 2, the one after it 4, and
+///   any older one 1. The core only compares epochs with a record's and adds one.
+/// - The stored lease's etag becomes `v1` and any other `old`.
+/// - A node's present boot becomes 2, and every earlier run of any node becomes `GONE`.
+/// - Values nobody looks at again become 0 or `GONE`: who released a lease and when it would have
+///   expired, the reads left to an owner, and whatever a lapsed owner was doing.
+/// - Awaited requests are numbered by slot, and the rest are all number 0.
+///
+/// Needs `Leases.hasty`, which leaves no timer to keep. The test "simplifying a world changes nothing
+/// it can do" checks this against plain worlds.
+priv fn World.normal(mut w: World, m: Leases) {
+    World.clear(mut w)
+    let shift: u64 = w.time - START
+    let floor: u64 = START - m.timing.skew_ms
+    let seen = Seen { shift, floor, etags: [], epochs: [], boots: [n.own.node().boot for n in w.nodes] }
+    for actor in m.actors {
+        let object: Option<Object> = w.store.peek(lease_key(actor))
+        seen.etags.push(match object { .Some(o) => o.etag.clone(), .None => "" })
+        seen.epochs.push(match World.lease(w, actor) { .Some(l) => l.epoch.n, .None => 0 })
+    }
+    w.time = START
+
+    for i in 0..w.store.objects.len() {
+        w.store.objects[i].body = Seen.body(seen, m, w.store.objects[i].body)
+        w.store.objects[i].etag = "v1"
+    }
+    w.store.writes = std.num.min(w.store.writes, 1)
+
+    // Requests first, while the slots still hold the numbers they wait for.
+    for i in 0..w.net.len() {
+        let id: RequestId = w.net[i].id.clone()
+        let a: u64 = Leases.index(m, id.actor)
+        let seq: u64 = 0
+        let node = w.nodes[id.node.node]
+        if id.node == node.own.node() {
+            for k in 0..node.own.slots.len() {
+                if node.own.slots[k].actor == id.actor && Wait.seq(node.own.slots[k].wait) == .Some(id.seq) { seq = k + 1 }
+            }
+        }
+        w.net[i].id = RequestId { node: if seq == 0 { GONE } else { Seen.node(seen, id.node) }, actor: id.actor.clone(), seq }
+        let cargo: Cargo = match w.net[i].cargo {
+            .Sent(.PutIfAbsent { key, body }) => .Sent(.PutIfAbsent { key: key.clone(), body: Seen.body(seen, m, body) }),
+            .Sent(.PutIfMatch { key, etag, body }) =>
+                .Sent(.PutIfMatch { key: key.clone(), etag: Seen.etag(seen, a, etag), body: Seen.body(seen, m, body) }),
+            .Answered(.Ok { etag, body }) => .Answered(.Ok { etag: Seen.etag(seen, a, etag), body: Seen.body(seen, m, body) }),
+            .Sent { .. } | .Answered { .. } => w.net[i].cargo.clone(),
+        }
+        w.net[i].cargo = cargo
+    }
+    // Insertion sort by request, then by content.
+    for i in 1..std.num.max(w.net.len(), 1) {
+        let j: u64 = i
+        while j > 0 && Message.before(w.net[j], w.net[j - 1]) {
+            w.net.swap(j, j - 1)
+            j -= 1
+        }
+    }
+
+    for n in 0..w.nodes.len() {
+        let clock: u64 = START + w.nodes[n].ahead
+        w.nodes[n].own.port.node = Seen.node(seen, w.nodes[n].own.port.node)
+        w.nodes[n].own.port.clock = clock
+        w.nodes[n].own.port.seq = w.nodes[n].own.slots.len()
+        for k in 0..w.nodes[n].own.slots.len() {
+            let a: u64 = Leases.index(m, w.nodes[n].own.slots[k].actor)
+            let s = w.nodes[n].own.slots[k].clone()
+            let expires_ms: u64 = if s.goal == .Hold { Seen.time(seen, s.expires_ms, clock) } else { 0 }
+            let wait: Wait = match s.wait {
+                .Until { .. } => s.wait,
+                .Read { .. } => .Read { seq: k + 1, due_ms: 0 },
+                .Write { expires_ms: 0, .. } => .Write { seq: k + 1, due_ms: 0, expires_ms: 0 },
+                .Write { expires_ms: asked, .. } => .Write { seq: k + 1, due_ms: 0, expires_ms: Seen.time(seen, asked, floor) },
+            }
+            let etag: Option<str> = match s.etag { .Some(tag) => .Some(Seen.etag(seen, a, tag)), .None => .None }
+            w.nodes[n].own.slots[k] = Slot {
+                actor: s.actor.clone(), goal: s.goal, epoch: Seen.epoch(seen, a, s.epoch), expires_ms, etag, reads: s.reads, wait,
+            }
+        }
+        for a in 0..m.actors.len() {
+            w.nodes[n].told[a] = Seen.epoch(seen, a, Epoch { n: w.nodes[n].told[a] }).n
+        }
+    }
+    for a in 0..m.actors.len() {
+        w.granted[a] = if w.granted[a] == seen.epochs[a] { Seen.epoch(seen, a, Epoch { n: w.granted[a] }).n } else { 0 }
+    }
+}
+
+/// What a world's values are simplified against.
+priv struct Seen {
+    shift: u64,
+    /// The earliest time that still differs from the ones before it.
+    floor: u64,
+    /// For each actor, the etag and epoch in the store, or empty and zero.
+    etags: Vec<str>,
+    epochs: Vec<u64>,
+    boots: Vec<u64>,
+}
+
+priv fn Seen.time(v: Seen, t: u64, floor: u64) -> u64 { std.num.max(t, v.shift + floor) - v.shift }
+
+priv fn Seen.etag(v: Seen, a: u64, etag: str) -> str {
+    if etag.is_empty() { "" } else if etag == v.etags[a] { "v1" } else { "old" }
+}
+
+priv fn Seen.epoch(v: Seen, a: u64, epoch: Epoch) -> Epoch {
+    let now: u64 = v.epochs[a]
+    if now == 0 || epoch.n == 0 || epoch == NOWHERE { return epoch }
+    if epoch.n + 1 < now { return Epoch { n: 1 } }
+    Epoch { n: epoch.n + 3 - now }
+}
+
+priv fn Seen.node(v: Seen, id: NodeId) -> NodeId {
+    if id != GONE && id.boot == v.boots[id.node] { NodeId { node: id.node, boot: 2 } } else { GONE }
+}
+
+priv fn Seen.body(v: Seen, m: Leases, body: [u8]) -> Vec<u8> {
+    let read: Result<Lease, BadLease> = try Lease.decode(body)
+    let .Some(l) = read.ok() else { return body.to_vec() }
+    let a: u64 = Leases.index(m, l.actor)
+    Lease {
+        actor: l.actor.clone(),
+        holder: if l.status == .Held { Seen.node(v, l.holder) } else { GONE },
+        epoch: Seen.epoch(v, a, l.epoch),
+        status: l.status,
+        expires_ms: if l.status == .Held { Seen.time(v, l.expires_ms, v.floor) } else { 0 },
+    }.encode()
+}
+
+priv fn Wait.seq(w: Wait) -> Option<u64> {
+    match w {
+        .Read { seq, .. } | .Write { seq, .. } => .Some(seq),
+        .Until { .. } => .None,
+    }
+}
+
+priv fn Message.before(a: Message, b: Message) -> bool {
+    if a.id != b.id { return before(a.id, b.id) }
+    // Only writes nobody waits for share a number. `Leases.late` is small, so this is rare.
+    std.Hash.hash(a.cargo) < std.Hash.hash(b.cargo)
+}
+
+priv fn before(a: RequestId, b: RequestId) -> bool {
+    if a.node != b.node { return a.node < b.node }
+    if a.actor != b.actor { return a.actor < b.actor }
+    a.seq < b.seq
+}
+
+priv fn World.post(mut w: World, id: RequestId, op: StoreOp) {
+    let at: u64 = 0
+    while at < w.net.len() && before(w.net[at].id, id) { at += 1 }
+    let msg = Message { id: id.clone(), cargo: .Sent(op.clone()) }
+    insert_at(mut w.net, at, move msg)
+}
+
+/// Whether the node still waits for the answer to `id`. An owner whose lease has run out does not:
+/// it is fenced before it looks at anything.
+priv fn World.awaited(w: World, id: RequestId) -> bool {
+    let node = w.nodes[id.node.node]
+    if id.node != node.own.node() { return false }
+    for s in node.own.slots {
+        if s.actor == id.actor {
+            return Wait.seq(s.wait) == .Some(id.seq) && !Slot.over(s, w.time + node.ahead)
+        }
+    }
+    false
+}
+
+/// Whether this is an owner whose lease has run out.
+priv fn Slot.over(s: Slot, clock: u64) -> bool { s.goal == .Hold && clock >= s.expires_ms }
+
+/// The same wait, already due.
+priv fn Wait.hasty(w: Wait) -> Wait {
+    match w {
+        .Until { .. } => .Until { at_ms: 0 },
+        .Read { seq, .. } => .Read { seq, due_ms: 0 },
+        .Write { seq, expires_ms, .. } => .Write { seq, due_ms: 0, expires_ms },
+    }
+}
+
+/// Settle what can only go one way. A write whose condition can never hold again is as good as
+/// refused. (`MemStore` never repeats an etag, and a created record stays.) Reads, answers and
+/// refused writes that nobody waits for are gone, and so are late writes beyond the most the run
+/// may have.
+priv fn Leases.tidy(m: Leases, mut w: World) {
+    let late: u64 = 0
+    let i: u64 = 0
+    while i < w.net.len() {
+        let keep: bool = World.awaited(w, w.net[i].id)
+        if w.net[i].cargo is .Sent(op) && op.is_write() {
+            if Leases.may_land(m, w, op) {
+                if !keep {
+                    late += 1
+                    keep = late <= m.late
+                }
+            } else {
+                w.net[i].cargo = .Answered(.PreconditionFailed)
+            }
+        }
+        if keep { i += 1 } else { let _ = w.net.try_remove(i) }
+    }
+}
+
+priv fn Leases.may_land(m: Leases, w: World, op: StoreOp) -> bool {
+    if m.bug == .ConditionsIgnored || m.bug == .ReleaseDeletes { return true }
+    match op {
+        .Get { .. } => false,
+        .PutIfAbsent { key, .. } => w.store.peek(key).is_none(),
+        .PutIfMatch { key, etag, .. } => match w.store.peek(key) {
+            .Some(object) => object.etag == etag,
+            .None => false,
+        },
+        .Delete { .. } => true,
+    }
+}
+
+/// The request as this model's store takes it.
+priv fn Leases.bend(m: Leases, w: World, op: StoreOp) -> StoreOp {
+    match op {
+        .PutIfAbsent { key, body } | .PutIfMatch { key, body, .. } if m.bug == .ConditionsIgnored => {
+            match w.store.peek(key) {
+                .Some(object) => .PutIfMatch { key: key.clone(), etag: object.etag, body: body.clone() },
+                .None => .PutIfAbsent { key: key.clone(), body: body.clone() },
+            }
+        },
+        .PutIfMatch { key, body, .. } if m.bug == .ReleaseDeletes && body[4] == 1 => .Delete { key: key.clone() },
+        _ => op.clone(),
+    }
+}
+
+/// Whether record `b` may replace record `a`.
+priv fn follows(a: Lease, b: Lease) -> bool {
+    if a.epoch != b.epoch { return a.epoch < b.epoch }
+    if a.status == .Released { return false }
+    b.status == .Released || (a.holder == b.holder && a.expires_ms <= b.expires_ms)
+}
+
+impl verify.Model<World, Act> for Leases {
+    fn init(m: Leases, mut out: Vec<World>) {
+        if !m.from_worlds.is_empty() {
+            for w in m.from_worlds { out.push(w.clone()) }
+            return
+        }
+        let gap: u64 = if m.bug == .SkewUnderstated { m.timing.skew_ms + 1 } else { m.timing.skew_ms }
+        let w = World {
+            time: START,
+            nodes: [
+                Node {
+                    own: Leases.boot(m, NodeId { node, boot: 1 }),
+                    ahead: if node < m.ahead { gap } else { 0 },
+                    told: [0 for _a in m.actors],
+                }
+                for node in 0..m.nodes
+            ],
+            store: MemStore.new(),
+            net: [],
+            granted: [0 for _a in m.actors],
+            broken: .None,
+        }
+        if m.normal { World.normal(mut w, m) }
+        out.push(w)
+    }
+
+    fn actions(m: Leases, w: World, mut out: Vec<Act>) {
+        out.push(.Tick)
+        for node in 0..m.nodes {
+            for actor in 0..m.actors.len() {
+                match World.goal(w, node, m.actors[actor]) {
+                    .None => out.push(.Acquire { node, actor }),
+                    .Some(goal) => if goal != .Release { out.push(.Release { node, actor }) },
+                }
+            }
+            if w.nodes[node].own.next_wakeup_ms() is .Some(at) && at <= World.clock(w, node) { out.push(.Timer { node }) }
+            out.push(.Restart { node })
+        }
+        for msg in 0..w.net.len() {
+            out.push(if w.net[msg].cargo is .Sent { .. } { .Apply { msg } } else { .Deliver { msg } })
+            if !World.awaited(w, w.net[msg].id) {
+                out.push(.Drop { msg })
+            } else if m.bug == .UnknownReadAsOk && w.net[msg].cargo is .Sent(op) && op.is_write() {
+                out.push(.Mislead { msg })
+            }
+        }
+    }
+
+    fn step(m: Leases, s: World, act: Act) -> Option<World> {
+        let w: World = s.clone()
+        match act {
+            .Tick => w.time += 1,
+            .Acquire { node, actor } => Leases.feed(m, mut w, node, .Acquire { actor: m.actors[actor].clone() }),
+            .Release { node, actor } => Leases.feed(m, mut w, node, .Release { actor: m.actors[actor].clone() }),
+            .Timer { node } => Leases.feed(m, mut w, node, .Timer),
+            .Apply { msg } => {
+                let actor: ActorId = w.net[msg].id.actor.clone()
+                let old: Option<Lease> = World.lease(w, actor)
+                let .Sent(sent) = s.net[msg].cargo else { return .None }
+                let resp: StoreResp = MemStore.apply(mut w.store, Leases.bend(m, w, sent))
+                w.net[msg].cargo = .Answered(resp)
+                let new: Option<Lease> = World.lease(w, actor)
+                let fine: bool = match old {
+                    .None => true,
+                    .Some(a) => match new {
+                        .None => false,
+                        .Some(b) => a == b || follows(a, b),
+                    },
+                }
+                // The planted bugs in the store must show up as two owners, not here.
+                if !fine && m.bug == .None { World.break_rule(mut w, "lease record went backwards") }
+            },
+            .Deliver { msg } => {
+                let .Answered(resp) = s.net[msg].cargo else { return .None }
+                let _ = w.net.try_remove(msg)
+                let id: RequestId = s.net[msg].id.clone()
+                Leases.feed(m, mut w, s.net[msg].id.node.node, .Reply { id, resp: resp.clone() })
+            },
+            .Mislead { msg } => {
+                let ok: StoreResp = .Ok { etag: "?", body: [] }
+                Leases.feed(m, mut w, s.net[msg].id.node.node, .Reply { id: s.net[msg].id.clone(), resp: ok })
+            },
+            .Drop { msg } => { let _ = w.net.try_remove(msg) },
+            .Restart { node } => {
+                let boot: u64 = w.nodes[node].own.node().boot + 1
+                w.nodes[node].own = Leases.boot(m, NodeId { node, boot })
+                w.nodes[node].told = [0 for _a in m.actors]
+            },
+        }
+        Leases.tidy(m, mut w)
+        if m.normal { World.normal(mut w, m) }
+        .Some(w)
+    }
+
+    fn check(m: Leases, w: World, mut broken: Vec<verify.FailureId>) {
+        // Most planted bugs have to show up as two owners, whatever they break before that.
+        if w.broken is .Some(rule) && (m.bug == .None || m.bug == .ReleaseDeletes) {
+            broken.push(verify.FailureId.invariant("step", .Custom(rule.clone())))
+        }
+        for n in w.nodes {
+            if n.own.validate() is .Some(rule) { broken.push(verify.FailureId.invariant("validate", .Custom(rule))) }
+        }
+        for a in 0..m.actors.len() {
+            let owners: u64 = 0
+            for node in 0..m.nodes {
+                let .Some(epoch) = Leases.acts_as(m, w, node, a) else { continue }
+                owners += 1
+                // The store agrees with every owner, so nobody else can be about to become one.
+                let backed: bool = match World.lease(w, m.actors[a]) {
+                    .Some(l) => l.holder == w.nodes[node].own.node() && l.epoch == epoch && l.status == .Held,
+                    .None => false,
+                }
+                if !backed && m.bug == .None { broken.push(verify.FailureId.invariant("owner", .Custom("not backed by the store"))) }
+            }
+            if owners > 1 { broken.push(verify.FailureId.invariant("owner", .Custom("two owners"))) }
+        }
+    }
+}
+
+impl verify.Named<Act> for Leases {
+    fn action_name(_m: Leases, act: Act) -> str { "$act" }
+}
+
+impl verify.Symmetric<World> for Leases {
+    fn canonical(m: Leases, w: World) -> World {
+        let simple: World = w.clone()
+        World.normal(mut simple, m)
+        simple
+    }
+}
+
+/// Two nodes after one actor, for as long as they like: any number of claims, releases, restarts,
+/// lost answers and stalls. The bounds are a lease of two ticks, a clock allowance of one, one late
+/// write at a time, and one more read for a claim or release whose write went wrong.
+priv fn endless(ahead: u64) -> Leases fails { BadActorId } {
+    Leases {
+        timing: Timing { lease_ms: 2, renew_before_ms: 1, request_ms: 1, retry_ms: 1, skew_ms: 1 },
+        nodes: 2,
+        ahead,
+        actors: [ActorId.new("a")?],
+        reads: 1,
+        late: 1,
+        hasty: true,
+        normal: true,
+    }
+}
+
+/// Prove the invariants in every reachable world, and that the worlds include the hard ones.
+priv fn prove(m: Leases) needs { std.test.Asserts } {
+    let space = verify.spec<Leases, World, Act>(m.clone()).explore(.{ name: "leases" })
+    let reached = verify.ReachTracker.new()
+    for i in 0..space.states_len() {
+        let .Some(w) = space.get_cloned(i) else { continue }
+        let stored_lease: Option<Lease> = World.lease(w, m.actors[0])
+        for n in 0..w.nodes.len() {
+            for s in w.nodes[n].own.slots {
+                let over: bool = Slot.over(s, World.clock(w, n))
+                let _ = reached.sometimes("a stalled owner has been replaced", over && Leases.acts_as(m, w, 1 - n, 0).is_some())
+                let .Some(l) = stored_lease else { continue }
+                let held: bool = l.holder == w.nodes[n].own.node() && l.epoch == s.epoch && l.status == .Held
+                let _ = reached.sometimes("a claim landed unseen", held && s.goal == .Claim)
+                let _ = reached.sometimes("a renewal landed unseen", held && s.goal == .Hold && !over && l.expires_ms > s.expires_ms)
+            }
+        }
+        for msg in w.net {
+            let _ = reached.sometimes("a late write may still land", !World.awaited(w, msg.id))
+        }
+    }
+    reached.assert_all()
+}
+
+@timeout(ms: 180_000)
+test "one owner at a time, in every run of two nodes whose clocks agree" {
+    prove(endless(0)?)
+}
+
+@timeout(ms: 180_000)
+test "one owner at a time, in every run of two nodes whose clocks differ by the allowance" {
+    prove(endless(1)?)
+}
+
+/// Walk plain worlds, and fail if two that simplify alike have next worlds that do not.
+priv fn check_simplifying(m: Leases) needs { std.test.Asserts } {
+    let plain: Leases = Leases { normal: false, late: 9, ..m.clone() }
+    let found = verify.spec<Leases, World, Act>(plain).fold().try_explore(.{ name: "simplify", max_states: .Some(30_000) })
+    assert found.verdict is .Bounded { reason: .MaxStates, .. }
+}
+
+@timeout(ms: 90_000)
+test "simplifying a world changes nothing it can do" {
+    for ahead in 0..2 {
+        // From the start, and from worlds spread over the first 100,000 of the proof.
+        let m: Leases = endless(ahead)?
+        check_simplifying(m)
+        let space = verify.spec<Leases, World, Act>(m.clone()).try_explore(.{ name: "leases", max_states: .Some(100_000) }).space
+        for i in 0..space.states_len() {
+            if i % 97 == 0 && space.get_cloned(i) is .Some(w) { m.from_worlds.push(w.clone()) }
+        }
+        check_simplifying(m)
+    }
+}
+
+/// More of everything, with real timers, on random runs.
+priv fn crowd() -> Leases fails { BadActorId } {
+    Leases {
+        timing: Timing { lease_ms: 9, renew_before_ms: 5, request_ms: 2, retry_ms: 1, skew_ms: 2 },
+        nodes: 3,
+        ahead: 1,
+        actors: [ActorId.new("a")?, ActorId.new("b")?],
+        reads: READS,
+        late: 6,
+        hasty: false,
+        normal: false,
+    }
+}
+
+test "one owner at a time, in random runs of three nodes and two actors" {
+    verify.spec<Leases, World, Act>(crowd()?).campaign(.{ name: "crowd", seed: 7, trials: 400, max_steps: 200 })
+}
+
+/// Hunt for `bug`, in plain worlds where that is quick enough.
+priv fn hunt(bug: Bug, nodes: u64, ahead: u64) -> verify.Proof<Act> fails { BadActorId } {
+    let m: Leases = Leases { normal: bug == .EventsTrusted, bug, nodes, ..endless(ahead)? }
+    verify.spec<Leases, World, Act>(m).try_explore(.{ name: "leases", max_states: .Some(300_000) }).verdict
+}
+
+@timeout(ms: 90_000)
+test "a planted bug in anything the proof rests on is caught" {
+    let two: verify.FailureKind = .Custom("two owners")
+    verify.assert_all_break([
+        verify.breaks("the store ignores conditions", hunt(.ConditionsIgnored, 2, 0)?, op: .Some("owner"), kind: .Some(two.clone())),
+        verify.breaks("clocks differ by more than allowed", hunt(.SkewUnderstated, 2, 1)?, op: .Some("owner"), kind: .Some(two.clone())),
+        verify.breaks("an unknown write counts as done", hunt(.UnknownReadAsOk, 2, 0)?, op: .Some("owner"), kind: .Some(two.clone())),
+        verify.breaks("the caller trusts old events", hunt(.EventsTrusted, 2, 0)?, op: .Some("owner"), kind: .Some(two)),
+        verify.breaks("a release deletes the record", hunt(.ReleaseDeletes, 1, 0)?, op: .Some("step"), kind: .Some(.Custom("epoch reused"))),
+    ])
+}

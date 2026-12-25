@@ -1,0 +1,219 @@
+namespace storage
+
+// One actor's SQLite database, on `bsqlite`. The rows, the last committed transaction and the
+// epoch that committed it change in one SQLite transaction, so after a crash the file always says
+// exactly which transaction its rows are at. SQLite's default journal and sync settings stay on:
+// a commit that returned has reached the disk.
+//
+// The connection's clock is never set, so `bsqlite`'s stopped clock applies and the same writes
+// give the same file.
+
+/// An open actor database, and the only way its rows change.
+pub linear struct ActorDb {
+    priv db: bsqlite.Database,
+    priv actor: str,
+    priv epoch: u64,
+    priv txid: u64,
+    /// A write failed, so the file may be on either side of it. Only a reopen can tell.
+    priv unsure: bool = false,
+}
+
+@derive(Eq, Hash, Show)
+pub struct Row { pub key: str, pub val: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub enum DbError {
+    /// The file holds no actor.
+    NotInitialized,
+    /// The file or a change file belongs to another actor.
+    WrongActor,
+    /// The caller's epoch is not the one this database was recovered under.
+    WrongEpoch { current: u64 },
+    /// A change file does not follow the transaction before it.
+    BrokenHistory { txid: u64 },
+    /// SQLite integers stop at 2^63 - 1, and an epoch or transaction is past that.
+    OutOfRange,
+    /// An earlier write failed. Close this handle and open the file again.
+    Unsure,
+    /// The file's own bookkeeping is unreadable.
+    BadMeta,
+    /// `bsqlite` failed, on a read or write of the file or on what the file holds.
+    Sqlite { error: bsqlite.Error },
+}
+
+priv const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS kv(key BLOB PRIMARY KEY, val BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS meta(id INTEGER PRIMARY KEY, actor BLOB NOT NULL, epoch INTEGER NOT NULL, txid INTEGER NOT NULL);
+"""
+
+priv fn open_file(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { DbError } {
+    bsqlite.Database.open_rw(path) catch { error => fail .Sqlite { error } }
+}
+
+priv fn script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { DbError } {
+    let _ = db.exec(sql) catch { error => fail .Sqlite { error } }
+}
+
+priv fn run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { DbError } {
+    let _ = db.exec_params(sql, params) catch { error => fail .Sqlite { error } }
+}
+
+priv fn select(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    db.query_params(sql, params) catch { error => fail .Sqlite { error } }
+}
+
+priv struct Meta { priv actor: str, priv epoch: u64, priv txid: u64 }
+
+priv fn sql_int(n: u64) -> bsqlite.OwnedVal fails { DbError } {
+    if n > std.i64.MAX.to_u64() { fail .OutOfRange }
+    .Int(n.to_i64())
+}
+
+priv fn sql_text(s: str) -> bsqlite.OwnedVal { .Blob(std.bytes.of_str(s)) }
+
+priv fn read_u64(rows: bsqlite.RowSet, column: u64) -> u64 fails { DbError } {
+    let .Some(cell) = rows.cell(0, column) else { fail .BadMeta }
+    let .Some(n) = cell.as_i64() else { fail .BadMeta }
+    if n < 0 { fail .BadMeta }
+    n.to_u64()
+}
+
+priv fn read_bytes(rows: bsqlite.RowSet, row: u64, column: u64) -> Vec<u8> fails { DbError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .BadMeta }
+    let .Some(data) = cell.as_blob() else { fail .BadMeta }
+    data.to_vec()
+}
+
+priv fn read_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { DbError } {
+    let data = read_bytes(rows, row, column)?
+    try { data.to_str()? } catch { std.Malformed { .. } => fail .BadMeta }
+}
+
+priv fn read_meta(mut db: bsqlite.Database) -> Option<Meta> needs { std.sys.Fs } fails { DbError } {
+    let made = select(mut db, "SELECT count(*) FROM sqlite_schema WHERE name = 'meta'", [])?
+    if read_u64(made, 0)? == 0 { return .None }
+    let rows = select(mut db, "SELECT actor, epoch, txid FROM meta WHERE id = 0", [])?
+    if rows.is_empty() { return .None }
+    .Some(Meta { actor: read_text(rows, 0, 0)?, epoch: read_u64(rows, 1)?, txid: read_u64(rows, 2)? })
+}
+
+/// The transaction a history ends at. It must start with a snapshot and leave nothing out.
+priv fn check_history(actor: str, epoch: u64, frames: Vec<Frame>) -> u64 fails { DbError } {
+    let txid: u64 = 0
+    for f in frames {
+        if f.actor != actor { fail .WrongActor }
+        if f.epoch > epoch { fail .WrongEpoch { current: f.epoch } }
+        let follows = f.min_txid > txid && f.min_txid - 1 == txid
+        let covers = f.is_snapshot() && f.max_txid >= txid
+        if f.max_txid < f.min_txid || !(follows || covers) { fail .BrokenHistory { txid: f.min_txid } }
+        txid = f.max_txid
+    }
+    txid
+}
+
+priv fn write_ops(mut db: bsqlite.Database, ops: Vec<Mutation>) needs { std.sys.Fs } fails { DbError } {
+    for op in ops {
+        match op {
+            .Put { key, val } => run(
+                mut db,
+                "INSERT INTO kv(key, val) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+                [sql_text(key), .Blob(val.clone())],
+            )?,
+            .Delete { key } => run(mut db, "DELETE FROM kv WHERE key = ?", [sql_text(key)])?,
+        }
+    }
+}
+
+/// Rebuilds the actor from its stored change files, for a new owner at `epoch`. No files means a
+/// new actor. Whatever the file held is replaced in one SQLite transaction, so a crash leaves the
+/// old contents or the new, and running it again gives the same result.
+///
+/// Refuses a file that a later epoch has written: this caller has been replaced.
+pub fn ActorDb.recover(path: str, actor: str, epoch: u64, frames: Vec<Frame>) -> ActorDb needs { std.sys.Fs } fails { DbError } {
+    let txid = check_history(actor, epoch, frames)?
+    let meta = [sql_text(actor), sql_int(epoch)?, sql_int(txid)?]
+    let db = open_file(path)?
+    errdefer bsqlite.Database.close(move db)
+    if read_meta(mut db)? is .Some(old) {
+        if old.actor != actor { fail .WrongActor }
+        if old.epoch > epoch { fail .WrongEpoch { current: old.epoch } }
+    }
+    // A failure before COMMIT closes the connection, which drops the open transaction.
+    script(mut db, "BEGIN IMMEDIATE")?
+    script(mut db, SCHEMA)?
+    script(mut db, "DELETE FROM kv")?
+    for f in frames {
+        if f.is_snapshot() { script(mut db, "DELETE FROM kv")? }
+        write_ops(mut db, f.ops)?
+    }
+    run(mut db, "INSERT OR REPLACE INTO meta(id, actor, epoch, txid) VALUES(0, ?, ?, ?)", meta)?
+    script(mut db, "COMMIT")?
+    ActorDb { db, actor: actor.clone(), epoch, txid }
+}
+
+/// Opens a file this node already has, at whatever transaction it last committed. It may hold
+/// commits the store never got, so a new activation uses [[ActorDb.recover]].
+pub fn ActorDb.open(path: str) -> ActorDb needs { std.sys.Fs } fails { DbError } {
+    let db = open_file(path)?
+    errdefer bsqlite.Database.close(move db)
+    let .Some(meta) = read_meta(mut db)? else { fail .NotInitialized }
+    ActorDb { db, actor: meta.actor, epoch: meta.epoch, txid: meta.txid }
+}
+
+pub fn ActorDb.close(move a: ActorDb) needs { std.sys.Fs } {
+    let ActorDb { db, .. } = move a
+    bsqlite.Database.close(move db)
+}
+
+pub fn ActorDb.actor(a: ActorDb) -> str { a.actor.clone() }
+
+pub fn ActorDb.epoch(a: ActorDb) -> u64 { a.epoch }
+
+/// The last committed transaction.
+pub fn ActorDb.txid(a: ActorDb) -> u64 { a.txid }
+
+/// Commits a batch as the next transaction and returns its change file, for
+/// [[Event.Committed]]. The batch lands whole or not at all.
+pub fn ActorDb.apply(mut a: ActorDb, epoch: u64, move ops: Vec<Mutation>) -> Frame needs { std.sys.Fs } fails { DbError } {
+    if a.unsure { fail .Unsure }
+    if epoch != a.epoch { fail .WrongEpoch { current: a.epoch } }
+    let txid = a.txid + 1
+    let meta = [sql_int(txid)?]
+    a.unsure = true
+    script(mut a.db, "BEGIN IMMEDIATE")?
+    write_ops(mut a.db, ops)?
+    run(mut a.db, "UPDATE meta SET txid = ? WHERE id = 0", meta)?
+    script(mut a.db, "COMMIT")?
+    a.unsure = false
+    a.txid = txid
+    Frame { actor: a.actor.clone(), epoch, min_txid: txid, max_txid: txid, ops }
+}
+
+pub fn ActorDb.get(mut a: ActorDb, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { DbError } {
+    if a.unsure { fail .Unsure }
+    let rows = select(mut a.db, "SELECT val FROM kv WHERE key = ?", [sql_text(key)])?
+    if rows.is_empty() { return .None }
+    .Some(read_bytes(rows, 0, 0)?)
+}
+
+/// Every row, in key order.
+pub fn ActorDb.rows(mut a: ActorDb) -> Vec<Row> needs { std.sys.Fs } fails { DbError } {
+    if a.unsure { fail .Unsure }
+    let found = select(mut a.db, "SELECT key, val FROM kv ORDER BY key", [])?
+    let rows: Vec<Row> = Vec.with_capacity(found.len())
+    for i in 0..found.len() {
+        rows.push(Row { key: read_text(found, i, 0)?, val: read_bytes(found, i, 1)? })
+    }
+    rows
+}
+
+/// Everything committed so far as one change file, or `None` before the first transaction.
+pub fn ActorDb.snapshot(mut a: ActorDb) -> Option<Frame> needs { std.sys.Fs } fails { DbError } {
+    if a.txid == 0 { return .None }
+    let ops: Vec<Mutation> = []
+    for row in move a.rows()? {
+        let Row { key, val } = move row
+        ops.push(.Put { key, val })
+    }
+    .Some(Frame { actor: a.actor.clone(), epoch: a.epoch, min_txid: 1, max_txid: a.txid, ops })
+}

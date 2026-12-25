@@ -1,0 +1,128 @@
+namespace ownership
+
+/// One request to a conditional-write object store such as S3. The core only describes requests;
+/// whoever drives it performs them and feeds the answer back as `Event.Reply`.
+///
+/// Each request is one indivisible step on one key, and a condition is checked in the same step as
+/// the write it guards.
+@derive(Eq, Hash)
+pub enum StoreOp {
+    Get { key: str },
+    /// Create the object (`If-None-Match: *`).
+    PutIfAbsent { key: str, body: Vec<u8> },
+    /// Replace the object that still has this etag (`If-Match: <etag>`).
+    PutIfMatch { key: str, etag: str, body: Vec<u8> },
+    /// Remove the object. The core never sends this: a deleted lease would restart its epochs.
+    Delete { key: str },
+}
+
+/// The key `op` names.
+pub fn StoreOp.key(op: StoreOp) -> view str {
+    match op {
+        .Get { key } => key,
+        .PutIfAbsent { key, .. } => key,
+        .PutIfMatch { key, .. } => key,
+        .Delete { key } => key,
+    }
+}
+
+/// Whether `op` can change the store.
+pub fn StoreOp.is_write(op: StoreOp) -> bool {
+    match op {
+        .Get { .. } => false,
+        .PutIfAbsent { .. } | .PutIfMatch { .. } | .Delete { .. } => true,
+    }
+}
+
+/// The store's answer to one `StoreOp`.
+@derive(Eq, Hash)
+pub enum StoreResp {
+    /// It worked. `etag` names the object now stored; `body` holds its bytes after a `Get` and is
+    /// empty after a write.
+    Ok { etag: str, body: Vec<u8> },
+    /// The condition did not hold, and nothing was written.
+    PreconditionFailed,
+    /// There is no object under the key, and nothing was written.
+    NotFound,
+    /// Nobody knows. A write may have landed, may still land later, or may never land.
+    /// Report every timeout, dropped connection and server error as this.
+    Unknown,
+}
+
+/// One stored object.
+@derive(Eq, Hash)
+pub struct Object {
+    pub key: str,
+    pub etag: str,
+    pub body: Vec<u8>,
+}
+
+/// A conditional-write store held in memory, for simulators and tests. Objects stay sorted by key,
+/// so two stores with the same contents and history are equal.
+@derive(Eq, Hash)
+pub struct MemStore {
+    priv objects: Vec<Object>,
+    /// Writes applied so far. Every write gets a new etag.
+    priv writes: u64,
+}
+
+pub fn MemStore.new() -> MemStore {
+    MemStore { objects: [], writes: 0 }
+}
+
+/// Apply one request in one step and answer it. Never answers `Unknown`: losing answers is up to
+/// the simulator.
+pub fn MemStore.apply(mut s: MemStore, op: StoreOp) -> StoreResp {
+    let at: u64 = MemStore.position(s, op.key())
+    let found: bool = at < s.objects.len() && s.objects[at].key == op.key()
+    match op {
+        .Get { .. } => {
+            if !found { return StoreResp.NotFound }
+            StoreResp.Ok { etag: s.objects[at].etag.clone(), body: s.objects[at].body.clone() }
+        },
+        .PutIfAbsent { key, body } => {
+            if found { return StoreResp.PreconditionFailed }
+            let etag: str = MemStore.next_etag(mut s)
+            let object = Object { key: key.clone(), etag: etag.clone(), body: body.clone() }
+            insert_at(mut s.objects, at, move object)
+            StoreResp.Ok { etag, body: [] }
+        },
+        .PutIfMatch { etag: want, body, .. } => {
+            if !found { return StoreResp.NotFound }
+            if s.objects[at].etag != want { return StoreResp.PreconditionFailed }
+            let etag: str = MemStore.next_etag(mut s)
+            s.objects[at].etag = etag.clone()
+            s.objects[at].body = body.clone()
+            StoreResp.Ok { etag, body: [] }
+        },
+        .Delete { .. } => {
+            if found {
+                s.writes += 1
+                let _ = s.objects.try_remove(at)
+            }
+            StoreResp.Ok { etag: "", body: [] }
+        },
+    }
+}
+
+/// The object under `key`, if there is one.
+pub fn MemStore.peek(s: MemStore, key: str) -> Option<Object> {
+    let at: u64 = MemStore.position(s, key)
+    if at < s.objects.len() && s.objects[at].key == key { .Some(s.objects[at].clone()) } else { .None }
+}
+
+/// Where `key` is, or where it would go.
+priv fn MemStore.position(s: MemStore, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = s.objects.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if s.objects[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn MemStore.next_etag(mut s: MemStore) -> str {
+    s.writes += 1
+    "v${s.writes}"
+}

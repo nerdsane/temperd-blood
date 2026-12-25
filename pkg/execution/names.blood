@@ -1,0 +1,186 @@
+/// Wake entry keys, minutes, the covering test and the backoff. Pure functions with no clock.
+///
+/// `wake/2026-11-28/09/00/account-42/7-31` asks for `account-42` to be loaded at 09:00 UTC on
+/// 28 November. `7-31` is the epoch and a sequence number, which make the key unique, so a late
+/// delete of one entry can never remove another. The date, hour and minute have fixed widths, so key
+/// order is time order.
+namespace execution
+
+/// What every entry key starts with, and what a scan lists.
+pub const WAKE_PREFIX: str = "wake/"
+
+/// The elected scanner's record. It sorts after every entry and does not parse as one.
+pub const SCANNER_KEY: str = "wake/scanner.json"
+
+/// The last millisecond of the year 9999. A later deadline would break key order.
+pub const MAX_DEADLINE_MS: u64 = 253_402_300_799_999
+
+priv const MINUTE_MS: u64 = 60_000
+priv const DAY_MS: u64 = 86_400_000
+priv const BACKOFF_BASE_MS: u64 = 2_000
+priv const BACKOFF_CAP_MS: u64 = 120_000
+
+@derive(Eq, Hash, Show)
+pub struct EntryName {
+    pub minute_ms: u64,
+    pub actor: str,
+    pub epoch: u64,
+    pub sequence: u64,
+}
+
+/// The start of the minute holding this time.
+pub fn minute_of(ms: u64) -> u64 { ms - ms % MINUTE_MS }
+
+/// Whether an entry for this minute wakes the actor by this deadline.
+pub fn covers(entry_minute_ms: u64, deadline_ms: u64) -> bool {
+    entry_minute_ms <= minute_of(deadline_ms)
+}
+
+/// The wait after this many failed firings: 2 s doubling to 2 min.
+pub fn backoff_ms(attempt: u64) -> u64 {
+    // 2 s doubled six times is already past the cap.
+    if attempt >= 6 { return BACKOFF_CAP_MS }
+    std.num.min(BACKOFF_BASE_MS << attempt, BACKOFF_CAP_MS)
+}
+
+/// `wake/<year>-<month>-<day>/<hour>/<minute>/<actor>/<epoch>-<sequence>`, in UTC.
+pub fn wake_key(name: EntryName) -> str {
+    let civil = civil_from_days(name.minute_ms / DAY_MS)
+    let minutes = name.minute_ms % DAY_MS / MINUTE_MS
+    let out: str = WAKE_PREFIX.clone()
+    push_fixed(mut out, civil.year, 4)
+    out.push("-")
+    push_fixed(mut out, civil.month, 2)
+    out.push("-")
+    push_fixed(mut out, civil.day, 2)
+    out.push("/")
+    push_fixed(mut out, minutes / 60, 2)
+    out.push("/")
+    push_fixed(mut out, minutes % 60, 2)
+    out.push("/")
+    push_segment(mut out, name.actor)
+    out.push("/${name.epoch}-${name.sequence}")
+    out
+}
+
+/// The inverse of `wake_key`. Anything `wake_key` would not write is `.None`, such as the scanner's
+/// record, so one entry has one key.
+pub fn parse_wake_key(key: str) -> Option<EntryName> {
+    if !key.starts_with(WAKE_PREFIX) { return .None }
+    let parts = key.split("/")
+    if parts.len() != 6 { return .None }
+    let date = parts[1].split("-")
+    let id = parts[5].split("-")
+    if date.len() != 3 || id.len() != 2 { return .None }
+    let year = digits(date[0])?
+    let month = digits(date[1])?
+    let day = digits(date[2])?
+    let hour = digits(parts[2])?
+    let minute = digits(parts[3])?
+    let epoch = digits(id[0])?
+    let sequence = digits(id[1])?
+    if year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour > 23 || minute > 59 { return .None }
+    let actor = parse_segment(parts[4])?
+    let name = EntryName {
+        minute_ms: days_from_civil(year, month, day) * DAY_MS + (hour * 60 + minute) * MINUTE_MS,
+        actor,
+        epoch,
+        sequence,
+    }
+    // Writing the name back catches every other spelling: widths, leading zeros, 31 February.
+    if wake_key(name) == key { .Some(name) } else { .None }
+}
+
+/// `x` in decimal, with zeros before it up to `width`.
+priv fn push_fixed(mut out: str, x: u64, width: u64) {
+    std.text.push_u64_pad_start(mut out, x, width, std.text.Char('0'))
+}
+
+priv fn digits(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    (try std.num.parse_u64(text)).ok()
+}
+
+/// An actor's name as one path segment. Every byte but a letter, a digit, `-` or `_` becomes `%XX`,
+/// so a name with a slash in it stays one segment.
+priv fn push_segment(mut out: str, actor: str) {
+    for i in 0..actor.len() {
+        let b: u8 = actor.byte(i)
+        if is_plain(b) {
+            out.push(actor[i..i + 1])
+        } else {
+            out.push("%")
+            let high = (b >> 4).to_u64()
+            let low = (b & 15).to_u64()
+            out.push(HEX[high..high + 1])
+            out.push(HEX[low..low + 1])
+        }
+    }
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+priv fn is_plain(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// The actor a segment encodes.
+priv fn parse_segment(segment: str) -> Option<str> {
+    if segment.len() == 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < segment.len() {
+        let b: u8 = segment.byte(i)
+        if b == '%' {
+            if i + 2 >= segment.len() { return .None }
+            let high = hex_value(segment.byte(i + 1))?
+            let low = hex_value(segment.byte(i + 2))?
+            out.push(high << 4 | low)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    (try std.Vec.to_str(out)).ok()
+}
+
+@derive(Copy)
+priv struct Civil { year: u64, month: u64, day: u64 }
+
+/// Days since 1970-01-01 for a date from 1970 on.
+priv fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    // Years run from March, so the leap day comes last in its year.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month > 2 { month - 3 } else { month + 9 }
+    let era = y / 400
+    let year_of_era = y - era * 400
+    let day_of_year = (153 * m + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The date for a count of days since 1970-01-01.
+priv fn civil_from_days(days: u64) -> Civil {
+    let z = days + 719_468
+    let era = z / 146_097
+    let day_of_era = z - era * 146_097
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let m = (5 * day_of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    Civil {
+        year: year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 }),
+        month,
+        day: day_of_year - (153 * m + 2) / 5 + 1,
+    }
+}

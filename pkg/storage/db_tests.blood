@@ -1,0 +1,141 @@
+namespace storage
+
+// `ActorDb` on real SQLite files, in memory.
+
+/// What a file holds, read by a fresh connection.
+@derive(Eq, Show)
+priv struct Saved { priv epoch: u64, priv txid: u64, priv rows: Vec<Row> }
+
+priv fn saved(path: str) -> Saved needs { std.sys.Fs } fails { DbError } {
+    let a = ActorDb.open(path)?
+    defer ActorDb.close(move a)
+    let check = select(mut a.db, "PRAGMA integrity_check", [])?
+    if !(check.len() == 1 && check.cell(0, 0) is .Some(cell) && cell.as_str() == .Some("ok")) { fail .BadMeta }
+    Saved { epoch: a.epoch(), txid: a.txid(), rows: a.rows()? }
+}
+
+priv fn recovered(path: str, actor: str, epoch: u64, frames: Vec<Frame>) -> Saved needs { std.sys.Fs } fails { DbError } {
+    let a = ActorDb.recover(path, actor, epoch, frames)?
+    ActorDb.close(move a)
+    saved(path)?
+}
+
+priv fn commit(path: str, epoch: u64, ops: Vec<Mutation>) -> Frame needs { std.sys.Fs } fails { DbError } {
+    let a = ActorDb.open(path)?
+    defer ActorDb.close(move a)
+    a.apply(epoch, ops.clone())?
+}
+
+/// A random batch over a few keys, so that writes overwrite and delete each other.
+priv fn draw_ops(mut t: std.Tape) -> Vec<Mutation> {
+    t.vec<Mutation>(5) { mut t =>
+        let key = "key-${t.pick(6)}"
+        if t.pick(4) == 0 { Mutation.Delete { key } } else { Mutation.Put { key, val: t.bytes(900) } }
+    }
+}
+
+test "a batch commits whole, reads back, and survives a reopen" {
+    provide { std.sys.MemFs } {
+        let a = ActorDb.recover("/n1/a.db", "a", 1, [])?
+        defer ActorDb.close(move a)
+        assert a.txid() == 0 && a.epoch() == 1 && a.actor() == "a"
+        assert a.rows()?.is_empty() && a.snapshot()? is .None
+        let ops: Vec<Mutation> = [
+            .Put { key: "b", val: [1u8] }, .Put { key: "a", val: [] }, .Put { key: "b", val: [2u8, 0u8] },
+            .Put { key: "gone", val: [3u8] }, .Delete { key: "gone" },
+        ]
+        assert a.apply(1, ops.clone())? == Frame { actor: "a", epoch: 1, min_txid: 1, max_txid: 1, ops }
+        assert a.txid() == 1
+        assert a.rows()? == [Row { key: "a", val: [] }, Row { key: "b", val: [2u8, 0u8] }]
+        assert a.get("b")? == .Some([2u8, 0u8]) && a.get("a")? == .Some([]) && a.get("gone")? is .None
+    }
+    provide { std.sys.MemFs } {
+        assert recovered("/a.db", "a", 1, [])? == Saved { epoch: 1, txid: 0, rows: [] }
+        let f = commit("/a.db", 1, [.Put { key: "k", val: [7u8] }])?
+        assert f.min_txid == 1 && commit("/a.db", 1, [])?.min_txid == 2
+        assert saved("/a.db")? == Saved { epoch: 1, txid: 2, rows: [Row { key: "k", val: [7u8] }] }
+    }
+}
+
+test "keys keep every byte, in byte order" {
+    provide { std.sys.MemFs } {
+        let keys = ["", "A", "a", "a\0b", "a'b", "é", "ключ"]
+        let ops: Vec<Mutation> = []
+        let want: Vec<Row> = []
+        for k in keys {
+            ops.push(.Put { key: k.clone(), val: std.bytes.of_str(k) })
+            want.push(Row { key: k.clone(), val: std.bytes.of_str(k) })
+        }
+        ops.reverse()
+        assert recovered("/a.db", "a", 1, [Frame { ops, ..change("a", 1, 1) }])?.rows == want
+    }
+}
+
+test "a snapshot in the middle of a history replaces every row before it" {
+    provide { std.sys.MemFs } {
+        let snap = Frame { min_txid: 1, max_txid: 2, ops: [.Put { key: "kept", val: [5u8] }], ..change("a", 1, 2) }
+        let got = recovered("/a.db", "a", 2, [change("a", 1, 1), change("a", 1, 2), snap, change("a", 1, 3)])?
+        assert got == Saved { epoch: 2, txid: 3, rows: [Row { key: "k3", val: [3u8] }, Row { key: "kept", val: [5u8] }] }
+    }
+}
+
+test "only the database's own epoch may commit" {
+    provide { std.sys.MemFs } {
+        let _ = recovered("/a.db", "a", 3, [])?
+        for epoch in [2u64, 4] { assert (try commit("/a.db", epoch, [])).err() == .Some(DbError.WrongEpoch { current: 3 }) }
+        assert saved("/a.db")?.txid == 0
+    }
+}
+
+test "a history with a hole, another actor or a later epoch is not replayed" {
+    provide { std.sys.MemFs } {
+        let bad: Vec<(Vec<Frame>, DbError)> = [
+            ([change("a", 1, 2)], .BrokenHistory { txid: 2 }),
+            ([change("a", 1, 1), change("a", 1, 3)], .BrokenHistory { txid: 3 }),
+            ([change("a", 1, 1), change("a", 1, 2), change("a", 1, 2)], .BrokenHistory { txid: 2 }),
+            ([change("b", 1, 1)], .WrongActor),
+            ([change("a", 3, 1)], .WrongEpoch { current: 3 }),
+            ([Frame { max_txid: std.u64.MAX, ..change("a", 1, 1) }], .OutOfRange),
+        ]
+        for b in bad { assert (try recovered("/a.db", "a", 2, b.0)).err() == .Some(b.1) }
+        assert (try saved("/a.db")).err() == .Some(DbError.NotInitialized)
+    }
+}
+
+test "a recovery replaces what a replaced owner left behind, and never the other way round" {
+    provide { std.sys.MemFs } {
+        let _ = recovered("/a.db", "a", 1, [])?
+        let _ = commit("/a.db", 1, [.Put { key: "unsaved", val: [1u8] }])?
+        let want = Saved { epoch: 2, txid: 1, rows: [Row { key: "k1", val: [1u8] }] }
+        assert recovered("/a.db", "a", 2, [change("a", 1, 1)])? == want
+        assert (try recovered("/a.db", "a", 1, [])).err() == .Some(DbError.WrongEpoch { current: 2 })
+        assert (try recovered("/a.db", "b", 3, [])).err() == .Some(DbError.WrongActor)
+        assert saved("/a.db")? == want
+    }
+}
+
+test "any run of commits rebuilds to the same rows and transaction on another node" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.MemFs } {
+        let a = ActorDb.recover("/n1/a.db", "a", 1, [])?
+        defer ActorDb.close(move a)
+        let frames: Vec<Frame> = []
+        let commits = t.uint_span(1, 12)
+        for _ in 0..commits {
+            // Through bytes, as the store would hand them back.
+            let bytes = encode_frame(a.apply(1, draw_ops(mut t))?)?
+            frames.push(decode_frame(bytes)?)
+        }
+        let want = Saved { epoch: 2, txid: commits, rows: a.rows()? }
+        assert want.rows == rows_after(frames)
+        assert recovered("/n2/a.db", "a", 2, frames)? == want
+        // Again, over the file it left.
+        assert recovered("/n2/a.db", "a", 2, frames)? == want
+        // One snapshot gives what the whole history gives, and history goes on from it.
+        let .Some(snap) = a.snapshot()? else { fail NotFound {} }
+        assert recovered("/n3/a.db", "a", 2, [snap.clone()])? == want
+        let next = Frame { min_txid: commits + 1, max_txid: commits + 1, ..change("a", 1, 1) }
+        frames.push(next.clone())
+        assert recovered("/n3/a.db", "a", 3, [snap, next])? == Saved { epoch: 3, txid: commits + 1, rows: rows_after(frames) }
+    }
+}

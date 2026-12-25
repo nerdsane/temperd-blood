@@ -1,0 +1,88 @@
+namespace storage
+
+// The whole pipeline: the coordinator, SQLite files and an object store that loses requests and
+// answers, through a series of owners that die at any moment.
+
+/// One owner's process: its coordinator, and where its database is.
+priv struct Owner { priv s: Storage, priv path: str, priv epoch: u64, priv now: u64, priv durable: u64 }
+
+/// Answers one request. One in four is lost, half of those after the store carried it out.
+priv fn flaky(mut store: ObjectMap, mut t: std.Tape, op: StoreOp) -> StoreReply {
+    let luck = t.pick(8)
+    if luck == 0 { return .Failed }
+    let reply = store.apply(op)
+    if luck == 1 { .Failed } else { move reply }
+}
+
+/// Runs an event and what follows from it until nothing is left to wait for, or the process dies.
+/// One request in `die` kills it, or none if that is 0. Says whether it lived.
+priv fn settle(mut o: Owner, mut store: ObjectMap, mut t: std.Tape, die: u64, move event: Event) -> bool needs { std.sys.Fs } fails { DbError, NotFound } {
+    let queue: Vec<Event> = [move event]
+    loop {
+        if queue.is_empty() {
+            let .Some(at) = o.s.next_wakeup() else { return true }
+            o.now = at
+            queue.push(.Tick)
+        }
+        for e in o.s.step(o.now, queue.remove(0)?) {
+            match e {
+                .Send { id, op } => {
+                    if die > 0 && t.pick(die) == 0 {
+                        // The request may be on its way already.
+                        if t.bool() { let _ = store.apply(op) }
+                        return false
+                    }
+                    queue.push(.Completed { id: id.clone(), reply: flaky(mut store, mut t, op) })
+                }
+                .Install { actor, epoch, frames } => {
+                    let a = ActorDb.recover(o.path, actor, epoch, frames)?
+                    defer ActorDb.close(move a)
+                    queue.push(.Installed { actor: actor.clone(), epoch, base: a.snapshot()? })
+                }
+                .Durable { txid, .. } => o.durable = txid,
+                .Restored { .. } => (),
+                .Refused { .. } | .Failed { .. } => fail NotFound {},
+            }
+        }
+        continue()
+    }
+}
+
+test "owners that die at any moment lose no durable transaction, and recover exact rows" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let store = ObjectMap.new()
+    // Every transaction in the surviving history, and how many of them were durable.
+    let history: Vec<Frame> = []
+    let durable: u64 = 0
+    let deaths: u64 = 0
+    provide { std.sys.MemFs } {
+        for epoch in 1u64..=12 {
+            // Three nodes, so an owner often finds a stale file from an earlier turn.
+            let o = Owner { s: Storage.new(.{ snapshot_every: 3 }), path: "/n${t.pick(3)}/a.db", epoch, now: 0, durable: 0 }
+            let last = epoch == 12
+            let die: u64 = if last { 0 } else { 14 }
+            if !settle(mut o, mut store, mut t, die, .Activate { actor: "a", epoch })? { deaths += 1; continue }
+            let got = saved(o.path)?
+            assert got.epoch == epoch && got.txid >= durable && got.txid <= history.len()
+            // Transactions past the restored one were never durable, and are gone for good.
+            history.truncate(got.txid)
+            assert got.rows == rows_after(history) && o.durable == got.txid
+            durable = got.txid
+            for _ in 0..t.uint_span(1, 6) {
+                let f = commit(o.path, epoch, draw_ops(mut t))?
+                history.push(f.clone())
+                let alive = settle(mut o, mut store, mut t, die, .Committed { frame: f })?
+                durable = std.num.max(durable, o.durable)
+                if !alive { deaths += 1; break }
+                assert o.s.is_durable("a", epoch, history.len()) && o.s.may_release("a")
+                if o.s.wants_snapshot("a") {
+                    let a = ActorDb.open(o.path)?
+                    defer ActorDb.close(move a)
+                    let .Some(snap) = a.snapshot()? else { fail NotFound {} }
+                    if !settle(mut o, mut store, mut t, die, .Committed { frame: snap })? { deaths += 1; break }
+                }
+            }
+        }
+        assert deaths > 0 && durable == history.len()
+    }
+}

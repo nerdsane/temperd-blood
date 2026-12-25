@@ -1,0 +1,219 @@
+namespace storage
+
+// Every order of events, up to a bound, on the real coordinator: two nodes, one actor and one
+// store. Any node may claim the actor at any moment, so a replaced owner is often still writing.
+// Requests can be answered in any order, or time out and still land later.
+//
+// Each committed transaction writes its own number, unique across nodes, so two histories that
+// differ can't look alike.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    /// The node claims the next epoch and activates.
+    Claim { node: u64 },
+    Commit { node: u64 },
+    /// The store carries out this request, and the node hears the answer.
+    Deliver { at: u64 },
+    /// The node gives up on this request, which may still land.
+    Timeout { at: u64 },
+}
+
+impl verify.Named<Act> for Swarm {
+    fn action_name(_m: Swarm, a: Act) -> str {
+        match a {
+            .Claim { .. } => "claim",
+            .Commit { .. } => "commit",
+            .Deliver { .. } => "deliver",
+            .Timeout { .. } => "timeout",
+        }
+    }
+}
+
+@derive(Eq, Hash)
+priv struct Wire { priv node: u64, priv id: RequestId, priv op: StoreOp }
+
+@derive(Eq, Hash)
+priv struct World {
+    priv nodes: Vec<Storage>,
+    /// The epoch each node last claimed, and what its database holds: entry `t - 1` is what
+    /// transaction `t` wrote.
+    priv epochs: Vec<u64>,
+    priv dbs: Vec<Vec<u8>>,
+    priv owner_epoch: u64,
+    priv store: ObjectMap,
+    priv wire: Vec<Wire>,
+    priv commits: u8,
+    priv timeouts: u64,
+    /// What clients were told is saved.
+    priv acked: Vec<u8>,
+    priv broken: Option<str>,
+}
+
+@derive(Copy)
+priv struct Swarm {
+    priv claims: u64,
+    priv commits: u8,
+    priv timeouts: u64,
+    /// Planted bugs, to show the checks below can fail.
+    priv ack_at_commit: bool = false,
+    priv ack_without_owner_check: bool = false,
+}
+
+priv fn starts_with(xs: Vec<u8>, prefix: Vec<u8>) -> bool {
+    prefix.len() <= xs.len() && xs.slice(0, prefix.len()) == prefix
+}
+
+priv fn write_of(txid: u64, id: u8) -> Mutation { .Put { key: "t$txid", val: [id] } }
+
+/// What a database rebuilt from these files holds.
+priv fn rebuilt(frames: Vec<Frame>) -> Vec<u8> {
+    let db: Vec<u8> = []
+    for f in frames {
+        if f.is_snapshot() { db.clear() }
+        for op in f.ops { if op is .Put { val, .. } { db.push(val[0]) } }
+    }
+    db
+}
+
+priv fn acknowledge(m: Swarm, mut w: World, node: u64, txid: u64) {
+    // The ownership check a reply still needs once its transaction is stored.
+    if w.epochs[node] != w.owner_epoch && !m.ack_without_owner_check { return }
+    let told = w.dbs[node].slice(0, txid)
+    if !starts_with(told, w.acked) && !starts_with(w.acked, told) { w.broken = .Some("two histories acknowledged") }
+    if told.len() > w.acked.len() { w.acked = told }
+}
+
+priv fn deliver_event(m: Swarm, mut w: World, node: u64, move event: Event) {
+    let queue: Vec<Event> = [move event]
+    while !queue.is_empty() {
+        let next = queue.remove(0) ?? Event.Tick
+        for e in w.nodes[node].step(0, move next) {
+            match e {
+                .Send { id, op } => w.wire.push(Wire { node, id: id.clone(), op: op.clone() }),
+                .Install { actor, epoch, frames } => {
+                    let db = rebuilt(frames)
+                    if epoch == w.owner_epoch && !starts_with(db, w.acked) { w.broken = .Some("acknowledged write lost") }
+                    let base: Option<Frame> = .None
+                    if !db.is_empty() {
+                        let ops: Vec<Mutation> = []
+                        for i in 0..db.len() { ops.push(write_of(i + 1, db[i])) }
+                        base = .Some(Frame { actor: actor.clone(), epoch, min_txid: 1, max_txid: db.len(), ops })
+                    }
+                    w.dbs[node] = db
+                    queue.push(.Installed { actor: actor.clone(), epoch, base })
+                }
+                .Restored { .. } => (),
+                .Durable { txid, .. } => acknowledge(m, mut w, node, txid),
+                .Refused { .. } => w.broken = .Some("refused"),
+                .Failed { .. } => w.broken = .Some("failed"),
+            }
+        }
+    }
+}
+
+priv fn is_active(w: World, node: u64) -> bool {
+    w.nodes[node].status("a") is .Some(st) && st.stage is .Active
+}
+
+impl verify.Model<World, Act> for Swarm {
+    fn init(_m: Swarm, mut out: Vec<World>) {
+        // No wait between tries, because this world has no clock.
+        let s = Storage.new(.{ retry_base_ms: 0, retry_max_ms: 0 })
+        out.push(World {
+            nodes: [s.clone(), s.clone()], epochs: [0, 0], dbs: [[], []], owner_epoch: 0, store: ObjectMap.new(),
+            wire: [], commits: 0u8, timeouts: 0, acked: [], broken: .None,
+        })
+    }
+
+    fn actions(m: Swarm, w: World, mut out: Vec<Act>) {
+        for node in 0..2u64 {
+            if w.owner_epoch < m.claims { out.push(.Claim { node }) }
+            if is_active(w, node) && w.commits < m.commits { out.push(.Commit { node }) }
+        }
+        for at in 0..w.wire.len() {
+            out.push(.Deliver { at })
+            if w.timeouts < m.timeouts { out.push(.Timeout { at }) }
+        }
+    }
+
+    fn step(m: Swarm, w: World, a: Act) -> Option<World> {
+        let n = w.clone()
+        match a {
+            .Claim { node } => {
+                n.owner_epoch += 1
+                n.epochs[node] = n.owner_epoch
+                let epoch = n.owner_epoch
+                deliver_event(m, mut n, node, .Activate { actor: "a", epoch })
+            }
+            .Commit { node } => {
+                n.commits += 1u8
+                n.dbs[node].push(n.commits)
+                let txid = n.dbs[node].len()
+                let epoch = n.epochs[node]
+                let frame = Frame { actor: "a", epoch, min_txid: txid, max_txid: txid, ops: [write_of(txid, n.commits)] }
+                deliver_event(m, mut n, node, .Committed { frame })
+                if m.ack_at_commit { acknowledge(m, mut n, node, txid) }
+            }
+            .Deliver { at } => {
+                let Wire { node, id, op } = move (n.wire.remove(at) catch { NotFound {} => return .None })
+                let reply = n.store.apply(op)
+                deliver_event(m, mut n, node, .Completed { id, reply })
+            }
+            .Timeout { at } => {
+                n.timeouts += 1
+                let node = n.wire[at].node
+                let id = n.wire[at].id.clone()
+                deliver_event(m, mut n, node, .Completed { id, reply: .Failed })
+                deliver_event(m, mut n, node, .Tick)
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Swarm, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.broken is .Some(what) { broken.push(verify.FailureId.invariant("history", .Custom(what.clone()))) }
+        // What the current owner calls durable must be what the store would give back now.
+        for node in 0..2u64 {
+            if !is_active(w, node) || w.epochs[node] != w.owner_epoch { continue }
+            let .Some(st) = w.nodes[node].status("a") else { continue }
+            if !starts_with(stored_history(w.store), w.dbs[node].slice(0, st.durable_txid)) {
+                broken.push(verify.FailureId.invariant("durable", .Custom("not in the store")))
+            }
+        }
+    }
+}
+
+/// What a restore from the store would hold right now.
+priv fn stored_history(store: ObjectMap) -> Vec<u8> {
+    let names: Vec<Name> = []
+    for o in store.objects { if parse_key("a", o.0) is .Some(n) { names.push(n) } }
+    let plan = plan_restore(names) catch { PlanError.Overlap { .. } => return [] }
+    let frames: Vec<Frame> = []
+    let reader = store.clone()
+    for n in plan {
+        if reader.apply(.Get { key: object_key("a", n) }) is .Found { bytes } {
+            if (try decode_frame(bytes)) is .Ok(f) { frames.push(f.clone()) }
+        }
+    }
+    rebuilt(frames)
+}
+
+priv fn verdict(move m: Swarm) -> verify.Proof<Act> {
+    verify.spec<Swarm, World, Act>(move m).try_explore(.{ name: "storage", deadlock: false }).verdict
+}
+
+test "no order of claims, commits, answers and timeouts loses or forks an acknowledged history" {
+    let proof = verdict(Swarm { claims: 3, commits: 2u8, timeouts: 1 })
+    // 91,563 states today. Far fewer would mean the bounds no longer reach a second owner.
+    assert proof is .Proved { stats: .Graph { states, .. } } && states > 50_000
+    proof.assert_proved()
+}
+
+test "the model notices an early acknowledgement, and a reply sent without an ownership check" {
+    verify.assert_all_break([
+        verify.breaks("ack at commit", verdict(Swarm { claims: 2, commits: 1u8, timeouts: 0, ack_at_commit: true }),
+            op: .Some("history"), kind: .Some(.Custom("acknowledged write lost"))),
+        verify.breaks("ack without owner check", verdict(Swarm { claims: 2, commits: 2u8, timeouts: 0, ack_without_owner_check: true }),
+            op: .Some("history")),
+    ])
+}

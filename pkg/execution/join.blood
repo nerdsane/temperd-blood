@@ -1,0 +1,90 @@
+/// How the two cores talk. They never call each other: `step_both` turns each one's effects into the
+/// other's events, and returns only what the outside world must do. Like the cores it does no I/O,
+/// so the same inputs always give the same outputs.
+namespace execution
+
+/// An event for one core. `LeaseReady`, `Stopped` and `Tick` exist in both, so send each twice.
+@derive(Eq, Hash, Show)
+pub enum Input {
+    Exec { event: ExecEvent },
+    Timer { event: TimerEvent },
+}
+
+/// An effect the outside world performs.
+@derive(Eq, Hash, Show)
+pub enum Output {
+    Exec { effect: ExecEffect },
+    Timer { effect: TimerEffect },
+}
+
+/// Give this input to its core, and every effect meant for the other core to that one, until only
+/// effects for the outside world are left.
+pub fn step_both(mut exec: Execution, mut timers: Timers, now_ms: u64, move input: Input) -> Vec<Output> {
+    let out: Vec<Output> = []
+    // First in, first out, so each core hears of things in the order they happened.
+    let todo: Vec<Input> = [input]
+    while todo.try_remove(0) is .Some(next) {
+        match move next {
+            .Exec { event } => {
+                for effect in move exec.step(now_ms, move event) {
+                    if effect.for_timers() is .Some(e) { todo.push(.Timer(e)) } else { out.push(.Exec(effect)) }
+                }
+            },
+            .Timer { event } => {
+                for effect in move timers.step(now_ms, move event) {
+                    if effect.for_exec() is .Some(e) { todo.push(.Exec(e)) } else { out.push(.Timer(effect)) }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The timer event this effect is, or `.None` if the outside world performs it.
+pub fn ExecEffect.for_timers(effect: ExecEffect) -> Option<TimerEvent> {
+    match effect {
+        .PlanEntry { actor, epoch, work, change, moving } => .Some(.Plan {
+            actor: actor.clone(),
+            epoch,
+            work,
+            change: change.clone(),
+            moving,
+        }),
+        .TimersLoaded { actor, epoch, change } => .Some(.ActorLoaded { actor: actor.clone(), epoch, change: change.clone() }),
+        .TimersCommitted { actor, epoch, change } => .Some(.Committed { actor: actor.clone(), epoch, change: change.clone() }),
+        .TimersObserved { actor, epoch, change, moving } => .Some(.Observed {
+            actor: actor.clone(),
+            epoch,
+            change: change.clone(),
+            moving,
+        }),
+        .EntryAbandoned { actor, epoch, work } => .Some(.Abandoned { actor: actor.clone(), epoch, work }),
+        .TimersUnloaded { actor, epoch } => .Some(.ActorUnloaded { actor: actor.clone(), epoch }),
+        .RetireEntries { entries } => .Some(.Retire { entries: entries.clone() }),
+        .WakeRefused { actor } => .Some(.WakeRefused { actor: actor.clone() }),
+        .Load { .. } | .Start { .. } | .Commit { .. } | .Rollback { .. } | .Persist { .. } => .None,
+        .CheckLease { .. } | .Reply { .. } | .Send { .. } | .Refuse { .. } => .None,
+        .Unload { .. } | .Abort { .. } => .None,
+    }
+}
+
+/// The actor event this effect is, or `.None` if the outside world performs it.
+pub fn TimerEffect.for_exec(effect: TimerEffect) -> Option<ExecEvent> {
+    match effect {
+        .Load { actor } => .Some(.Wake { actor: actor.clone() }),
+        .Due { actor, epoch } => .Some(.TimerDue { actor: actor.clone(), epoch }),
+        .Reconcile { actor, epoch } => .Some(.ReconcileWanted { actor: actor.clone(), epoch }),
+        .Cleanup { actor, epoch, entry } => .Some(.CleanupWanted { actor: actor.clone(), epoch, entry: entry.clone() }),
+        .Planned { actor, work, edit, retire, wait } => .Some(.Planned {
+            actor: actor.clone(),
+            work,
+            edit: edit.clone(),
+            retire: retire.clone(),
+            wait,
+        }),
+        .EntryStored { actor, work } => .Some(.EntryStored { actor: actor.clone(), work }),
+        .EntryFailed { actor, work } => .Some(.EntryFailed { actor: actor.clone(), work }),
+        .PutEntry { .. } | .DeleteEntry { .. } | .ListEntries { .. } => .None,
+        .ReadScanner { .. } | .WriteScanner { .. } | .Wake { .. } => .None,
+    }
+}

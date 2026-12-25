@@ -1,0 +1,157 @@
+namespace storage
+
+priv fn sample_frame() -> Frame {
+    Frame {
+        actor: "account-42",
+        epoch: 7,
+        min_txid: 13,
+        max_txid: 13,
+        ops: [
+            .Put { key: "balance", val: [1u8, 0u8, 255u8] },
+            .Delete { key: "pending" },
+            .Put { key: "", val: [] },
+            .Put { key: "naïve/ключ", val: Vec.filled<u8>(700, 9u8) },
+        ],
+    }
+}
+
+/// Any valid frame.
+priv fn draw_frame(mut t: std.Tape) -> Frame {
+    let actor = "a${t.utf8(6)}"
+    let epoch = t.draw<u64>()
+    let min_txid = if t.bool() { 1u64 } else { t.uint_span(1, std.u64.MAX) }
+    let max_txid = t.uint_span(min_txid, std.u64.MAX)
+    let ops = t.vec<Mutation>(6) { mut t =>
+        if t.pick(3) == 0 { Mutation.Delete { key: t.utf8(12) } }
+        else { Mutation.Put { key: t.utf8(12), val: t.bytes(40) } }
+    }
+    Frame { actor, epoch, min_txid, max_txid, ops }
+}
+
+/// `bytes` with its checksum made right again, so a decode gets past it.
+priv fn reseal(mut bytes: Vec<u8>) {
+    let end = bytes.len() - CHECKSUM_LEN
+    bytes.put_u64_le(end, std.hash.fnv1a(bytes[0..end]))
+}
+
+priv fn refusal(bytes: [u8]) -> Option<LtxError> { (try decode_frame(bytes)).err() }
+
+test "a frame's bytes are fixed" {
+    let f = Frame { actor: "a", epoch: 2, min_txid: 3, max_txid: 3, ops: [.Put { key: "k", val: [9u8] }, .Delete { key: "z" }] }
+    let bytes = encode_frame(f)?
+    let want: Vec<u8> = []
+    want.push_str("TLTX")
+    want.push_u32_le(1u32)
+    for n in [2u64, 3, 3, 1, 2] { want.push_u64_le(n) }
+    want.push_str("a")
+    want.push(1u8)
+    want.push_u64_le(1)
+    want.push_str("k")
+    want.push_u64_le(1)
+    want.push(9u8)
+    want.push(2u8)
+    want.push_u64_le(1)
+    want.push_str("z")
+    want.push_u64_le(std.hash.fnv1a(want))
+    assert bytes == want
+}
+
+test "a frame survives a round trip" {
+    let f = sample_frame()
+    assert decode_frame(encode_frame(f)?)? == f
+    assert !f.is_snapshot()
+    let empty = Frame { actor: "a", epoch: 0, min_txid: 1, max_txid: 9, ops: [] }
+    assert decode_frame(encode_frame(empty)?)? == empty
+    assert empty.is_snapshot()
+}
+
+test "every truncation is refused" {
+    let bytes = encode_frame(sample_frame())?
+    for n in 0..bytes.len() { assert refusal(bytes[0..n]) is .Some }
+}
+
+test "every single-bit flip is refused" {
+    let bytes = encode_frame(sample_frame())?
+    for i in 0..bytes.len() {
+        for bit in 0u8..8u8 {
+            let bad = bytes.clone()
+            bad[i] = bad[i] ^ (1u8 << bit)
+            assert refusal(bad) is .Some
+        }
+    }
+}
+
+test "a file that lies under a valid checksum is refused, field by field" {
+    let good = encode_frame(sample_frame())?
+    // Offset, value, and what must be said about it.
+    let lies: Vec<(u64, u64, LtxError)> = [
+        (16, 0, .BadTxidRange),
+        (16, 14, .BadTxidRange),
+        (32, std.u64.MAX, .Truncated),
+        (32, 0, .EmptyActor),
+        (40, 5, .Truncated),
+        (40, 3, .TrailingBytes),
+        (59, std.u64.MAX - 8, .Truncated),
+    ]
+    for lie in lies {
+        let bad = good.clone()
+        bad.put_u64_le(lie.0, lie.1)
+        reseal(mut bad)
+        assert refusal(bad) == .Some(lie.2)
+    }
+    let tag = good.clone()
+    tag[58] = 3u8
+    reseal(mut tag)
+    assert refusal(tag) == .Some(.BadTag)
+    let text = good.clone()
+    text[48] = 0xFFu8
+    reseal(mut text)
+    assert refusal(text) == .Some(.BadText)
+    let magic = good.clone()
+    magic[0] = 0u8
+    reseal(mut magic)
+    assert refusal(magic) == .Some(.BadMagic)
+    let version = good.clone()
+    version[4] = 2u8
+    reseal(mut version)
+    assert refusal(version) == .Some(.BadVersion)
+    let sum = good.clone()
+    sum[60] = sum[60] ^ 1u8
+    assert refusal(sum) == .Some(.BadChecksum)
+}
+
+test "encoding refuses what decoding would" {
+    let backwards = Frame { min_txid: 14, ..sample_frame() }
+    assert (try encode_frame(backwards)).err() == .Some(LtxError.BadTxidRange)
+    let zero = Frame { min_txid: 0, ..sample_frame() }
+    assert (try encode_frame(zero)).err() == .Some(LtxError.BadTxidRange)
+    let nobody = Frame { actor: "", ..sample_frame() }
+    assert (try encode_frame(nobody)).err() == .Some(LtxError.EmptyActor)
+}
+
+test "any frame survives a round trip, and any damage to it is refused" (seed: u64, mut t: std.Tape) {
+    let f = draw_frame(mut t)
+    let bytes = encode_frame(f)?
+    assert decode_frame(bytes)? == f
+    assert encode_frame(f)? == bytes
+    let at = t.pick(bytes.len())
+    let bad = bytes.clone()
+    bad[at] = bad[at] ^ t.uint_span(1, 255).to_u8()
+    assert refusal(bad) is .Some
+    assert refusal(bytes[0..t.pick(bytes.len())]) is .Some
+}
+
+test "arbitrary rows under a valid checksum never trap, and decode to what encodes back" {
+    verify.property(.{ name: "ltx_hostile", seed: 11, trials: 400 }) { mut t =>
+        let bytes = try { encode_frame(draw_frame(mut t))? } catch { e => { let _ = e; return false } }
+        for _ in 0..t.uint_span(1, 4) {
+            let at = t.uint_span(8, bytes.len() - 9)
+            bytes[at] = t.draw<u8>()
+        }
+        reseal(mut bytes)
+        match (try decode_frame(bytes)) {
+            .Err(_) => true,
+            .Ok(f) => (try encode_frame(f)) == .Ok(bytes),
+        }
+    }
+}

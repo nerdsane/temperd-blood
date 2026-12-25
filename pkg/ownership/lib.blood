@@ -1,7 +1,553 @@
+/// Who owns which actor: one lease per actor in a conditional-write object store.
+///
+/// `Ownership` is the state machine of one node. It performs no I/O and reads no clock. A driver
+/// calls `step(mut own, now_ms, event)`, carries out each `Effect.Store` it returns, and feeds the
+/// answer back as `Event.Reply`. `next_wakeup_ms` says when to send the next `Event.Timer`.
+///
+/// What makes one owner at a time hold:
+///
+/// - **Every write is conditional** on the exact record the node last read or wrote, so of two
+///   nodes that act on one record only one succeeds.
+/// - **Every grant raises the epoch**, and nothing deletes a record, so epochs never repeat.
+/// - **A holder counts its lease from when it asked**, and stops at `expires_ms` on its own clock.
+///   Another node takes the lease only `skew_ms` after that on its clock. This is safe while any two
+///   clocks differ by at most `skew_ms`.
+/// - **A write whose answer is unknown is never sent again.** Sending a write uses up the etag, and
+///   only a fresh read or a confirmed write gives one back. So the record is always read again, and
+///   it says whether the write landed.
+///
+/// Ask `authority(own, actor, now_ms)` right before anything that needs ownership. Time passes with
+/// no event, so an earlier `Effect.Acquired` proves nothing, and `Effect.Fenced` can come late to a
+/// process that was paused.
 namespace ownership
 
-pub fn version() -> u32 { 1u32 }
-
-test "ownership stub" {
-    assert version() == 1u32
+/// How long things take. All in milliseconds.
+@derive(Copy, Eq, Hash, Show)
+pub struct Timing {
+    /// How long a grant or a renewal lasts, counted from when it was asked for.
+    pub lease_ms: u64 = 10_000,
+    /// Renewal starts this long before expiry, which leaves time to lose an answer and recover.
+    pub renew_before_ms: u64 = 6_700,
+    /// A request with no answer after this long counts as `StoreResp.Unknown`.
+    pub request_ms: u64 = 2_000,
+    /// The wait before reading again after a read that said nothing.
+    pub retry_ms: u64 = 250,
+    /// The most any two nodes' clocks may differ. Safety depends on this being true.
+    pub skew_ms: u64 = 1_000,
 }
+
+/// The `Timing` cannot work: every length but `skew_ms` must be above zero, `renew_before_ms`
+/// below `lease_ms`, and `request_ms` below `renew_before_ms` so that a lost renewal is noticed
+/// while the lease still runs.
+@derive(Copy, Eq, Show)
+pub struct BadTiming { pub timing: Timing }
+
+/// Names one request of one run of a node. An answer that no longer matches is ignored, so a driver
+/// may deliver answers late, twice, or to a node that has restarted.
+@derive(Eq, Hash, Show)
+pub struct RequestId {
+    pub node: NodeId,
+    pub actor: ActorId,
+    pub seq: u64,
+}
+
+@derive(Eq, Hash)
+pub enum Event {
+    /// Try to own the actor. Ends in `Acquired` or `Denied`. Ignored while the node already owns it
+    /// or is trying to.
+    Acquire { actor: ActorId },
+    /// Give the actor up. Stop all work on it first: authority ends in this step. Ignored for an
+    /// actor the node neither owns nor is trying to own.
+    Release { actor: ActorId },
+    /// Time has passed. Send one when `next_wakeup_ms` is due.
+    Timer,
+    /// The store answered a request.
+    Reply { id: RequestId, resp: StoreResp },
+}
+
+@derive(Eq, Hash)
+pub enum Effect {
+    /// Send this request, once, and feed its answer back as `Event.Reply`.
+    Store { id: RequestId, op: StoreOp },
+    /// This node owns the actor under `epoch`, until `expires_ms` on its own clock.
+    Acquired { actor: ActorId, epoch: Epoch, expires_ms: u64 },
+    /// The same grant now lasts longer.
+    Renewed { actor: ActorId, epoch: Epoch, expires_ms: u64 },
+    /// An `Acquire` ended without ownership.
+    Denied { actor: ActorId, why: Denial },
+    /// This node no longer owns the actor under `epoch`: drop everything held for it, unanswered.
+    /// Every `Acquired` is followed by exactly one of these, unless the process dies.
+    Fenced { actor: ActorId, epoch: Epoch, why: Loss },
+    /// Giving the lease back to the store has ended.
+    Released { actor: ActorId, epoch: Epoch, outcome: ReleaseOutcome },
+}
+
+/// Why an `Acquire` ended without ownership.
+@derive(Copy, Eq, Hash, Show)
+pub enum Denial {
+    /// Another node owns it. Its lease can be taken from `free_at_ms` on this node's clock, unless
+    /// it is renewed or released first.
+    HeldBy { holder: NodeId, epoch: Epoch, free_at_ms: u64 },
+    /// The store would not give a clear answer, or other nodes kept winning. The node may still
+    /// turn up as the holder in the store. It has no authority from that, and a later `Acquire`
+    /// takes the lease over at the next epoch.
+    Unavailable,
+    /// The node is still giving this actor back. Acquire again after `Released`.
+    Releasing,
+    /// A `Release` cancelled it.
+    Cancelled,
+    /// There are no more epochs.
+    EpochExhausted,
+}
+
+/// Why ownership ended.
+@derive(Copy, Eq, Hash, Show)
+pub enum Loss {
+    /// The lease ran out before a renewal was confirmed.
+    Expired,
+    /// The store's record is not this grant any more. Only a store or clock that breaks its promise
+    /// causes this before expiry.
+    Superseded,
+    /// This node gave it up.
+    Released,
+}
+
+/// How giving a lease back ended. Authority was already gone before it began.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReleaseOutcome {
+    /// The store holds the release, so another node can take over at once.
+    Stored,
+    /// The store's record is not this node's grant, so there was nothing to give back. After a
+    /// cancelled claim, the claim itself may still land and hold the actor until it expires.
+    NotHeld,
+    /// The store would not say. If the release did not land, others wait for the lease to expire.
+    Unconfirmed,
+}
+
+/// Reads one `Acquire` or `Release` may make before it gives up.
+priv const READS: u64 = 4
+
+/// What the node wants from one actor's lease.
+@derive(Copy, Eq, Hash)
+priv enum Goal { Claim, Hold, Release }
+
+/// What one actor's lease is waiting for.
+@derive(Copy, Eq, Hash)
+priv enum Wait {
+    Until { at_ms: u64 },
+    Read { seq: u64, due_ms: u64 },
+    /// `expires_ms` is what the write asks for.
+    Write { seq: u64, due_ms: u64, expires_ms: u64 },
+}
+
+@derive(Eq, Hash)
+priv struct Slot {
+    actor: ActorId,
+    goal: Goal,
+    /// The epoch held, given back, or last asked for. Zero before the first claim is sent.
+    epoch: Epoch,
+    /// The confirmed end of the lease. Means nothing while claiming.
+    expires_ms: u64,
+    /// The record this node may replace. Sending a write empties it, whatever comes of the write.
+    etag: Option<str>,
+    /// Reads left for a claim or a release.
+    reads: u64,
+    wait: Wait,
+}
+
+/// What every slot shares.
+@derive(Eq, Hash)
+priv struct Port {
+    node: NodeId,
+    timing: Timing,
+    /// The latest time seen. A clock that steps back cannot bring back a lost lease.
+    clock: u64,
+    /// The last request number used.
+    seq: u64,
+}
+
+/// One node's ownership state machine.
+@derive(Eq, Hash)
+pub struct Ownership {
+    priv port: Port,
+    /// Sorted by actor.
+    priv slots: Vec<Slot>,
+}
+
+pub fn Ownership.new(node: NodeId, timing: Timing) -> Ownership fails { BadTiming } {
+    let works: bool = timing.request_ms > 0 && timing.retry_ms > 0
+        && timing.request_ms < timing.renew_before_ms && timing.renew_before_ms < timing.lease_ms
+    if !works { fail BadTiming { timing } }
+    Ownership { port: Port { node, timing, clock: 0, seq: 0 }, slots: [] }
+}
+
+pub fn Ownership.node(own: Ownership) -> NodeId { own.port.node }
+
+/// The epoch under which this node owns `actor` at `now_ms`, or `None` when it does not. This is the
+/// check to make right before running a handler, saving a change or sending a reply.
+pub fn Ownership.authority(own: Ownership, actor: ActorId, now_ms: u64) -> Option<Epoch> {
+    let i: u64 = Ownership.position(own, actor)
+    if i == own.slots.len() || own.slots[i].actor != actor { return .None }
+    let now: u64 = std.num.max(now_ms, own.port.clock)
+    if own.slots[i].goal == .Hold && now < own.slots[i].expires_ms { .Some(own.slots[i].epoch) } else { .None }
+}
+
+/// The actors this node owns at `now_ms`, in name order. Release each of these for a clean stop.
+pub fn Ownership.owned(own: Ownership, now_ms: u64) -> Vec<ActorId> {
+    let now: u64 = std.num.max(now_ms, own.port.clock)
+    [s.actor.clone() for s in own.slots if s.goal == .Hold && now < s.expires_ms]
+}
+
+/// When the next `Event.Timer` is due, on the clock passed to `step`. `None` when nothing waits.
+pub fn Ownership.next_wakeup_ms(own: Ownership) -> Option<u64> {
+    let soonest: Option<u64> = .None
+    for s in own.slots {
+        let at: u64 = match s.wait {
+            .Until { at_ms } => at_ms,
+            .Read { due_ms, .. } | .Write { due_ms, .. } => due_ms,
+        }
+        let due: u64 = if s.goal == .Hold { std.num.min(at, s.expires_ms) } else { at }
+        soonest = match soonest {
+            .Some(t) => .Some(std.num.min(t, due)),
+            .None => .Some(due),
+        }
+    }
+    soonest
+}
+
+/// Take one event at `now_ms` and return what to do about it, in order.
+pub fn step(mut own: Ownership, now_ms: u64, event: Event) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    own.port.clock = std.num.max(own.port.clock, now_ms)
+    match event {
+        .Acquire { actor } => Ownership.acquire(mut own, actor, mut out),
+        .Release { actor } => Ownership.release(mut own, actor, mut out),
+        .Timer => Ownership.timer(mut own, mut out),
+        .Reply { id, resp } => Ownership.reply(mut own, id, resp, mut out),
+    }
+    out
+}
+
+/// The first rule about its own state that `own` breaks, for a simulator to check after each step.
+pub fn Ownership.validate(own: Ownership) -> Option<str> {
+    for i in 0..own.slots.len() {
+        let s = own.slots[i]
+        if i > 0 && own.slots[i - 1].actor >= s.actor { return .Some("slots are out of order") }
+        if s.wait is .Write { .. } && s.etag.is_some() { return .Some("an etag outlived the write that used it") }
+        if s.goal != .Claim && s.epoch.n == 0 { return .Some("a grant has no epoch") }
+        match s.wait {
+            .Read { seq, .. } | .Write { seq, .. } => {
+                if seq == 0 || seq > own.port.seq { return .Some("a request was never sent") }
+            },
+            .Until { .. } => {},
+        }
+    }
+    .None
+}
+
+/// Where `actor` is, or where it would go.
+priv fn Ownership.position(own: Ownership, actor: ActorId) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = own.slots.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if own.slots[mid].actor < actor { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where `actor`'s live slot is. An owner whose lease has run out is fenced here first.
+priv fn Ownership.find(mut own: Ownership, actor: ActorId, mut out: Vec<Effect>) -> Option<u64> {
+    let i: u64 = Ownership.position(own, actor)
+    if i == own.slots.len() || own.slots[i].actor != actor { return .None }
+    if Slot.lapsed(own.slots[i], own.port, mut out) {
+        let _ = own.slots.try_remove(i)
+        return .None
+    }
+    .Some(i)
+}
+
+/// Put `x` at `at`, moving what is there and after it one place on.
+priv fn insert_at<T>(mut v: Vec<T>, at: u64, move x: T) {
+    v.push(x)
+    let i: u64 = v.len() - 1
+    while i > at {
+        v.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Drop the slot at `i` unless it has more to do.
+priv fn Ownership.settle(mut own: Ownership, i: u64, keep: bool) {
+    if !keep { let _ = own.slots.try_remove(i) }
+}
+
+priv fn Ownership.acquire(mut own: Ownership, actor: ActorId, mut out: Vec<Effect>) {
+    if Ownership.find(mut own, actor, mut out) is .Some(i) {
+        if own.slots[i].goal == .Release { out.push(.Denied { actor: actor.clone(), why: .Releasing }) }
+        return
+    }
+    let slot = Slot {
+        actor: actor.clone(),
+        goal: .Claim,
+        epoch: Epoch { n: 0 },
+        expires_ms: 0,
+        etag: .None,
+        reads: READS,
+        wait: .Until { at_ms: own.port.clock },
+    }
+    Slot.read(mut slot, mut own.port, mut out)
+    let at: u64 = Ownership.position(own, actor)
+    insert_at(mut own.slots, at, move slot)
+}
+
+priv fn Ownership.release(mut own: Ownership, actor: ActorId, mut out: Vec<Effect>) {
+    let .Some(i) = Ownership.find(mut own, actor, mut out) else { return }
+    let keep: bool = Slot.release(mut own.slots[i], mut own.port, mut out)
+    Ownership.settle(mut own, i, keep)
+}
+
+priv fn Ownership.timer(mut own: Ownership, mut out: Vec<Effect>) {
+    let i: u64 = 0
+    while i < own.slots.len() {
+        let keep: bool = !Slot.lapsed(own.slots[i], own.port, mut out)
+            && Slot.wake(mut own.slots[i], mut own.port, mut out)
+        Ownership.settle(mut own, i, keep)
+        if keep { i += 1 }
+    }
+}
+
+priv fn Ownership.reply(mut own: Ownership, id: RequestId, resp: StoreResp, mut out: Vec<Effect>) {
+    if id.node != own.port.node { return }
+    let .Some(i) = Ownership.find(mut own, id.actor, mut out) else { return }
+    let awaited: bool = match own.slots[i].wait {
+        .Read { seq, .. } | .Write { seq, .. } => seq == id.seq,
+        .Until { .. } => false,
+    }
+    if !awaited { return }
+    let keep: bool = Slot.answer(mut own.slots[i], mut own.port, resp, mut out)
+    Ownership.settle(mut own, i, keep)
+}
+
+// ---- One actor's lease. Each of these returns whether the slot has more to do. ----
+
+/// Whether an owner's lease has run out. Says so in `out`, and the caller drops the slot. A renewal
+/// still on its way may land after this, which only delays the next owner.
+priv fn Slot.lapsed(s: Slot, port: Port, mut out: Vec<Effect>) -> bool {
+    if s.goal != .Hold || port.clock < s.expires_ms { return false }
+    out.push(.Fenced { actor: s.actor.clone(), epoch: s.epoch, why: .Expired })
+    true
+}
+
+/// Do what is due, if anything is.
+priv fn Slot.wake(mut s: Slot, mut port: Port, mut out: Vec<Effect>) -> bool {
+    match s.wait {
+        .Until { at_ms } => {
+            if at_ms > port.clock { return true }
+            Slot.proceed(mut s, mut port, mut out)
+        },
+        .Read { due_ms, .. } | .Write { due_ms, .. } => {
+            if due_ms > port.clock { return true }
+            Slot.answer(mut s, mut port, .Unknown, mut out)
+        },
+    }
+}
+
+/// Take the next step toward the goal: replace the record if its etag is known, and read it if not.
+priv fn Slot.proceed(mut s: Slot, mut port: Port, mut out: Vec<Effect>) -> bool {
+    if s.goal != .Claim && s.etag.is_some() {
+        let etag: Option<str> = std.mem.take(mut s.etag)
+        let status: LeaseStatus = if s.goal == .Hold { .Held } else { .Released }
+        Slot.write(mut s, mut port, etag, status, mut out)
+        return true
+    }
+    if s.goal != .Hold {
+        if s.reads == 0 { return Slot.give_up(s, mut out) }
+        s.reads -= 1
+    }
+    Slot.read(mut s, mut port, mut out)
+    true
+}
+
+/// A claim or a release has used all its reads.
+priv fn Slot.give_up(s: Slot, mut out: Vec<Effect>) -> bool {
+    if s.goal == .Release {
+        out.push(.Released { actor: s.actor.clone(), epoch: s.epoch, outcome: .Unconfirmed })
+    } else {
+        out.push(.Denied { actor: s.actor.clone(), why: .Unavailable })
+    }
+    false
+}
+
+priv fn Slot.read(mut s: Slot, mut port: Port, mut out: Vec<Effect>) {
+    let id: RequestId = Port.request(mut port, s.actor)
+    s.wait = .Read { seq: id.seq, due_ms: Port.after(port, port.timing.request_ms) }
+    out.push(.Store { id, op: .Get { key: lease_key(s.actor) } })
+}
+
+/// Write this node's record under `s.epoch`, over the record `etag` names or where there is none.
+priv fn Slot.write(mut s: Slot, mut port: Port, etag: Option<str>, status: LeaseStatus, mut out: Vec<Effect>) {
+    // A lease counts from here, when it is asked for, and not from when the answer comes.
+    let expires_ms: u64 = if status == .Held { Port.after(port, port.timing.lease_ms) } else { s.expires_ms }
+    let lease = Lease { actor: s.actor.clone(), holder: port.node, epoch: s.epoch, status, expires_ms }
+    let key: str = lease_key(s.actor)
+    let body: Vec<u8> = lease.encode()
+    let op: StoreOp = match etag {
+        .Some(tag) => .PutIfMatch { key, etag: tag.clone(), body },
+        .None => .PutIfAbsent { key, body },
+    }
+    let id: RequestId = Port.request(mut port, s.actor)
+    s.wait = .Write { seq: id.seq, due_ms: Port.after(port, port.timing.request_ms), expires_ms }
+    out.push(.Store { id, op })
+}
+
+/// The awaited answer has come, or is taken as `Unknown` because it did not.
+priv fn Slot.answer(mut s: Slot, mut port: Port, resp: StoreResp, mut out: Vec<Effect>) -> bool {
+    if s.wait is .Write { expires_ms, .. } {
+        return match resp {
+            .Ok { etag, .. } => Slot.written(mut s, mut port, etag, expires_ms, mut out),
+            // The record is not what this node thought, or nobody knows. Either way, read it.
+            .PreconditionFailed | .NotFound | .Unknown => Slot.proceed(mut s, mut port, mut out),
+        }
+    }
+    match resp {
+        .NotFound => Slot.missing(mut s, mut port, mut out),
+        .Ok { etag, body } => {
+            let found: Option<Lease> = Slot.own_record(s, body)
+            match found {
+                .Some(lease) => Slot.found(mut s, mut port, etag, lease, mut out),
+                .None => Slot.read_later(mut s, port, mut out),
+            }
+        },
+        .PreconditionFailed | .Unknown => Slot.read_later(mut s, port, mut out),
+    }
+}
+
+/// The lease in `body`, if it is a readable record of this actor. Anything else says no more about
+/// ownership than a read that failed.
+priv fn Slot.own_record(s: Slot, body: [u8]) -> Option<Lease> {
+    let lease: Lease = Lease.decode(body) catch { BadLease.Length | BadLease.Format | BadLease.Status | BadLease.Actor => return .None }
+    if lease.actor == s.actor { .Some(lease) } else { .None }
+}
+
+/// A read said nothing. An owner keeps trying until its lease runs out.
+priv fn Slot.read_later(mut s: Slot, port: Port, mut out: Vec<Effect>) -> bool {
+    if s.goal != .Hold && s.reads == 0 { return Slot.give_up(s, mut out) }
+    s.wait = .Until { at_ms: Port.after(port, port.timing.retry_ms) }
+    true
+}
+
+/// The store confirmed a write.
+priv fn Slot.written(mut s: Slot, mut port: Port, etag: str, expires_ms: u64, mut out: Vec<Effect>) -> bool {
+    match s.goal {
+        // The answer took longer than the lease lasts.
+        .Claim if expires_ms <= port.clock => Slot.proceed(mut s, mut port, mut out),
+        .Claim | .Hold => Slot.confirm(mut s, port, etag, expires_ms, mut out),
+        .Release => Slot.finish_release(s, .Stored, mut out),
+    }
+}
+
+/// The store holds this grant until `expires_ms`, which is still ahead.
+priv fn Slot.confirm(mut s: Slot, port: Port, etag: str, expires_ms: u64, mut out: Vec<Effect>) -> bool {
+    if s.goal == .Claim {
+        s.goal = .Hold
+        out.push(.Acquired { actor: s.actor.clone(), epoch: s.epoch, expires_ms })
+    } else if expires_ms > s.expires_ms {
+        out.push(.Renewed { actor: s.actor.clone(), epoch: s.epoch, expires_ms })
+    }
+    s.expires_ms = expires_ms
+    s.etag = .Some(etag.clone())
+    // The renewal point has already passed when a renewal did not land. Give the store a moment.
+    let renew_at: u64 = std.u64.saturating_sub(expires_ms, port.timing.renew_before_ms)
+    s.wait = .Until { at_ms: std.num.max(renew_at, Port.after(port, port.timing.retry_ms)) }
+    true
+}
+
+priv fn Slot.finish_release(s: Slot, outcome: ReleaseOutcome, mut out: Vec<Effect>) -> bool {
+    out.push(.Released { actor: s.actor.clone(), epoch: s.epoch, outcome })
+    false
+}
+
+/// A read found no record.
+priv fn Slot.missing(mut s: Slot, mut port: Port, mut out: Vec<Effect>) -> bool {
+    match s.goal {
+        .Claim => Slot.claim(mut s, mut port, Epoch { n: 0 }, .None, mut out),
+        .Hold => Slot.superseded(s, mut out),
+        .Release => Slot.finish_release(s, .NotHeld, mut out),
+    }
+}
+
+/// A read found `lease`.
+priv fn Slot.found(mut s: Slot, mut port: Port, etag: str, lease: Lease, mut out: Vec<Effect>) -> bool {
+    // This grant, or a claim for it that landed unseen.
+    let mine: bool = lease.holder == port.node && lease.epoch == s.epoch
+    match s.goal {
+        .Hold => {
+            if !mine || lease.status != .Held { return Slot.superseded(s, mut out) }
+            Slot.confirm(mut s, port, etag, lease.expires_ms, mut out)
+        },
+        .Release => {
+            if !mine { return Slot.finish_release(s, .NotHeld, mut out) }
+            if lease.status == .Released { return Slot.finish_release(s, .Stored, mut out) }
+            s.expires_ms = lease.expires_ms
+            s.etag = .Some(etag.clone())
+            Slot.proceed(mut s, mut port, mut out)
+        },
+        .Claim => {
+            if mine && lease.status == .Held && port.clock < lease.expires_ms {
+                return Slot.confirm(mut s, port, etag, lease.expires_ms, mut out)
+            }
+            // This run holds no authority now, so an older grant of its own is free to replace.
+            let free_at_ms: u64 = std.u64.saturating_add(lease.expires_ms, port.timing.skew_ms)
+            let free: bool = lease.status == .Released || lease.holder == port.node || port.clock >= free_at_ms
+            if !free {
+                out.push(.Denied {
+                    actor: s.actor.clone(),
+                    why: .HeldBy { holder: lease.holder, epoch: lease.epoch, free_at_ms },
+                })
+                return false
+            }
+            Slot.claim(mut s, mut port, lease.epoch, .Some(etag.clone()), mut out)
+        },
+    }
+}
+
+/// Ask for the epoch after `last`.
+priv fn Slot.claim(mut s: Slot, mut port: Port, last: Epoch, etag: Option<str>, mut out: Vec<Effect>) -> bool {
+    // Keep a read for afterwards, in case the answer is lost.
+    if s.reads == 0 { return Slot.give_up(s, mut out) }
+    let .Some(epoch) = last.next() else {
+        out.push(.Denied { actor: s.actor.clone(), why: .EpochExhausted })
+        return false
+    }
+    s.epoch = epoch
+    Slot.write(mut s, mut port, etag, .Held, mut out)
+    true
+}
+
+priv fn Slot.superseded(s: Slot, mut out: Vec<Effect>) -> bool {
+    out.push(.Fenced { actor: s.actor.clone(), epoch: s.epoch, why: .Superseded })
+    false
+}
+
+priv fn Slot.release(mut s: Slot, mut port: Port, mut out: Vec<Effect>) -> bool {
+    match s.goal {
+        .Release => return true,
+        .Hold => out.push(.Fenced { actor: s.actor.clone(), epoch: s.epoch, why: .Released }),
+        .Claim => {
+            out.push(.Denied { actor: s.actor.clone(), why: .Cancelled })
+            // No claim was ever sent, so the store has nothing to give back.
+            if s.epoch.n == 0 { return false }
+        },
+    }
+    s.goal = .Release
+    s.reads = READS
+    Slot.proceed(mut s, mut port, mut out)
+}
+
+priv fn Port.request(mut port: Port, actor: ActorId) -> RequestId {
+    port.seq += 1
+    RequestId { node: port.node, actor: actor.clone(), seq: port.seq }
+}
+
+priv fn Port.after(port: Port, ms: u64) -> u64 { std.u64.saturating_add(port.clock, ms) }

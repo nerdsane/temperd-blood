@@ -1,0 +1,466 @@
+/// An exhaustive check of the real `Execution` core, not of a sketch of it. The model's state holds
+/// the core itself, and its actions are everything the outside world may do next: a message arrives,
+/// a handler returns or fails, a commit lands, a frame reaches the object store late or never in
+/// time, a rival node takes the actor over, a check reads the owner record, its answer crawls back.
+///
+/// One actor, because actors share nothing but the limit on their number.
+namespace execution
+
+/// A bug planted in the core by the model, around the real step.
+@derive(Copy, Eq)
+priv enum GateBug {
+    None,
+    /// A reply leaves at its local commit.
+    ReleaseAtCommit,
+    /// A reply leaves once its frame is stored, with no ownership check.
+    SkipLeaseCheck,
+    /// An ownership check also frees tickets whose frame became durable after it began.
+    LateTicketJoinsCheck,
+    /// A lost lease lets held replies out as if they were saved.
+    SuccessOnLeaseLoss,
+    /// A message starts beside the handler that is running.
+    SecondHandler,
+    /// An actor loads again beside a handler a fence has not stopped yet.
+    ReloadBesideHandler,
+}
+
+/// What a reader outside the node could notice going wrong.
+@derive(Copy, Eq, Hash)
+priv enum Wrong {
+    TwoHandlers,
+    ReplyNotDurable,
+    ReplyNotOwned,
+    AnsweredTwice,
+    OutOfOrder,
+    UnloadedWhileBusy,
+    NeverAnswered,
+}
+
+priv fn Wrong.text(w: Wrong) -> str {
+    match w {
+        .TwoHandlers => "two handlers at once",
+        .ReplyNotDurable => "reply before its commit was durable",
+        .ReplyNotOwned => "reply without a later ownership check",
+        .AnsweredTwice => "answered twice",
+        .OutOfOrder => "out of order",
+        .UnloadedWhileBusy => "unloaded while busy",
+        .NeverAnswered => "never answered",
+    }
+}
+
+/// Something the core asked for and has not heard back about.
+@derive(Copy, Eq, Hash)
+priv enum Op {
+    Load { work: u64 },
+    Handle { work: u64, message: u64 },
+    Commit { work: u64, message: u64 },
+    Rollback { work: u64, message: u64 },
+    /// A frame on its way to the object store, and then the news that it is there.
+    Upload { epoch: u64, seq: u64 },
+    Uploaded { epoch: u64, seq: u64 },
+    /// A check on its way to the owner record, and then its answer on its way back.
+    Check { epoch: u64, check: u64 },
+    Checked { epoch: u64, check: u64, current: bool },
+    Unload { work: u64 },
+    /// Work a fence ended. `handler` says it may still be running, until it is aborted.
+    Abort { work: u64, handler: bool, reported: bool },
+}
+
+/// The work this op does for the core, unless it belongs to the reply gate.
+priv fn Op.work(op: Op) -> Option<u64> {
+    match op {
+        .Load { work } => .Some(work),
+        .Handle { work, .. } => .Some(work),
+        .Commit { work, .. } => .Some(work),
+        .Rollback { work, .. } => .Some(work),
+        .Unload { work } => .Some(work),
+        .Abort { work, .. } => .Some(work),
+        .Upload { .. } | .Uploaded { .. } | .Check { .. } | .Checked { .. } => .None,
+    }
+}
+
+/// The message whose run holds the handler slot through this op.
+priv fn Op.message(op: Op) -> Option<u64> {
+    match op {
+        .Handle { message, .. } => .Some(message),
+        .Commit { message, .. } => .Some(message),
+        .Rollback { message, .. } => .Some(message),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Act {
+    Deliver,
+    Tick,
+    /// Another node claims the actor.
+    Rival,
+    /// This node hears that it lost the actor.
+    HearLoss,
+    Finish { op: Op },
+    /// The handler returns an error, or nobody knows how the check ended.
+    Fail { op: Op },
+    /// The commit of a handler that only read: the database stays where it was.
+    ReadOnly { op: Op },
+    /// Aborted work reports as if nothing had happened.
+    LateReport { op: Op },
+}
+
+/// One message, as its sender and the object store see it.
+@derive(Copy, Eq, Hash)
+priv struct Sent {
+    /// The state its outcome stands on, once its run has finished.
+    epoch: u64,
+    seq: u64,
+    finished: bool,
+    /// A check that began after that state was durable found its epoch current.
+    cleared: bool,
+    answered: bool,
+}
+
+@derive(Eq, Hash)
+priv struct World {
+    core: Execution,
+    /// Sorted by nothing: ops finish in any order, so their order here only names the state.
+    ops: Vec<Op>,
+    /// The owner record: `saved[e]` is the last commit saved while `e` was current, and the last
+    /// index is the current epoch. A frame that lands under an older epoch saves nothing.
+    saved: Vec<u64>,
+    /// Whether the current epoch is this node's.
+    ours: bool,
+    /// The local database.
+    local: u64,
+    sent: Vec<Sent>,
+    last_started: u64,
+    last_replied: u64,
+    rivals_left: u64,
+    unknowns_left: u64,
+    wrong: Vec<Wrong>,
+}
+
+@derive(Copy)
+priv struct ExecModel {
+    messages: u64 = 3,
+    rivals: u64 = 1,
+    unknowns: u64 = 1,
+    failures: bool = true,
+    bug: GateBug = .None,
+}
+
+priv const ACTOR: str = "a"
+
+priv fn World.blame(mut w: World, wrong: Wrong) {
+    if !w.wrong.contains(wrong) { w.wrong.push(wrong) }
+}
+
+priv fn World.epoch(w: World) -> u64 { w.saved.len() - 1 }
+
+/// Feed the core one event and take on what it asks for.
+priv fn World.feed(mut w: World, bug: GateBug, move event: ExecEvent) {
+    let extra: Vec<ExecEffect> = []
+    plant_before(mut w.core, bug, event, mut extra)
+    let committed = event is .Committed { .. }
+    let durable = event is .FrameDurable { .. }
+    // Time stands still: the limits are zero, so a tick is due whenever it has something to do.
+    let effects = w.core.step(0, move event)
+    if (bug is .ReleaseAtCommit && committed) || (bug is .SkipLeaseCheck && durable) {
+        release_early(mut w.core, durable, mut effects)
+    }
+    effects.append_move(move extra)
+    for effect in effects { World.perform(mut w, effect) }
+    let running = w.ops.count { op => op.message().is_some() || op is .Abort { handler, .. } && handler }
+    if running > 1 { World.blame(mut w, .TwoHandlers) }
+    // With nothing left to hear and no tick to come, nobody will ever answer.
+    if w.ops.is_empty() && w.core.next_wakeup_ms().is_none() && w.sent.any({ m => !m.answered }) {
+        World.blame(mut w, .NeverAnswered)
+    }
+}
+
+priv fn World.perform(mut w: World, effect: ExecEffect) {
+    match effect {
+        .Load { work, .. } => w.ops.push(.Load { work }),
+        .Start { work, run, .. } => {
+            let .Message { message } = run else { return }
+            if message.id <= w.last_started { World.blame(mut w, .OutOfOrder) }
+            w.last_started = message.id
+            w.ops.push(.Handle { work, message: message.id })
+        },
+        .Commit { work, .. } => World.advance(mut w, work, true),
+        .Rollback { work, .. } => World.advance(mut w, work, false),
+        .Persist { epoch, seq, .. } => w.ops.push(.Upload { epoch, seq }),
+        .CheckLease { epoch, check, .. } => w.ops.push(.Check { epoch, check }),
+        .Unload { work, .. } => {
+            if w.sent.any({ m => !m.answered }) { World.blame(mut w, .UnloadedWhileBusy) }
+            w.ops.push(.Unload { work })
+        },
+        .Abort { work, .. } => {
+            for i in 0..w.ops.len() {
+                if w.ops[i].work() != .Some(work) { continue }
+                let handler = w.ops[i].message().is_some()
+                w.ops[i] = .Abort { work, handler, reported: !handler }
+            }
+        },
+        .Reply { message, outcome } => {
+            World.answer(mut w, message)
+            if outcome is .Unknown { return }
+            if message <= w.last_replied { World.blame(mut w, .OutOfOrder) }
+            w.last_replied = message
+            let m = w.sent[message - 1]
+            if !m.finished || w.saved[m.epoch] < m.seq {
+                World.blame(mut w, .ReplyNotDurable)
+            } else if !m.cleared {
+                World.blame(mut w, .ReplyNotOwned)
+            }
+        },
+        .Refuse { message, .. } => World.answer(mut w, message),
+        .PlanEntry { .. } | .Send { .. } | .TimersLoaded { .. } | .TimersCommitted { .. } => {},
+        .TimersObserved { .. } | .EntryAbandoned { .. } | .TimersUnloaded { .. } => {},
+        .RetireEntries { .. } | .WakeRefused { .. } => {},
+    }
+}
+
+/// A handler's run moves on to its commit or its rollback.
+priv fn World.advance(mut w: World, work: u64, commit: bool) {
+    for i in 0..w.ops.len() {
+        if w.ops[i].work() != .Some(work) { continue }
+        let .Some(message) = w.ops[i].message() else { return }
+        w.ops[i] = if commit { .Commit { work, message } } else { .Rollback { work, message } }
+    }
+}
+
+priv fn World.answer(mut w: World, message: u64) {
+    if w.sent[message - 1].answered { World.blame(mut w, .AnsweredTwice) }
+    w.sent[message - 1].answered = true
+}
+
+/// The run of this message is over, and its outcome stands on the local database as it is now.
+priv fn World.finish(mut w: World, message: u64) {
+    let epoch = w.core.epoch(ACTOR) ?? 0
+    w.sent[message - 1] = Sent { epoch, seq: w.local, finished: true, ..w.sent[message - 1] }
+}
+
+priv fn take_op(mut w: World, op: Op) -> bool {
+    let .Some(i) = w.ops.find_index({ o => o == op }) else { return false }
+    w.ops.try_remove(i).is_some()
+}
+
+priv fn World.complete(mut w: World, bug: GateBug, op: Op) {
+    let actor: str = ACTOR.clone()
+    let _ = take_op(mut w, op)
+    match op {
+        .Load { work } => {
+            // Claiming moves the epoch on, and restoring reads what the older epochs saved.
+            let seq = w.saved[World.epoch(w)]
+            w.saved.push(seq)
+            w.ours = true
+            w.local = seq
+            let epoch = World.epoch(w)
+            World.feed(mut w, bug, .Loaded { actor, work, epoch, seq, timers: TimerChange {} })
+        },
+        .Handle { work, .. } => {
+            w.ops.push(op)
+            World.feed(mut w, bug, .Returned { actor, work, result: .Ok { reply: [], sends: [], timers: .None } })
+        },
+        .Commit { work, message } => {
+            w.local += 1
+            World.finish(mut w, message)
+            World.feed(mut w, bug, .Committed { actor, work, seq: w.local })
+        },
+        .Rollback { work, message } => {
+            World.finish(mut w, message)
+            World.feed(mut w, bug, .RolledBack { actor, work })
+        },
+        .Upload { epoch, seq } => {
+            if epoch == World.epoch(w) { w.saved[epoch] = std.num.max(w.saved[epoch], seq) }
+            w.ops.push(.Uploaded { epoch, seq })
+        },
+        .Uploaded { epoch, seq } => World.feed(mut w, bug, .FrameDurable { actor, epoch, seq }),
+        .Check { epoch, check } => {
+            let current = w.ours && epoch == World.epoch(w)
+            if current {
+                for i in 0..w.sent.len() {
+                    let m = w.sent[i]
+                    if m.finished && m.epoch == epoch && m.seq <= w.saved[epoch] { w.sent[i].cleared = true }
+                }
+            }
+            w.ops.push(.Checked { epoch, check, current })
+        },
+        .Checked { epoch, check, current } => {
+            let verdict: LeaseVerdict = if current { .Current } else { .Lost }
+            World.feed(mut w, bug, .LeaseChecked { actor, epoch, check, verdict })
+        },
+        .Unload { work } => World.feed(mut w, bug, .Unloaded { actor, work }),
+        .Abort { work, .. } => World.feed(mut w, bug, .Aborted { actor, work }),
+    }
+}
+
+impl verify.Model<World, Act> for ExecModel {
+    fn init(m: Self, mut out: Vec<World>) {
+        let core = Execution.new(.{ idle_ms: 0, check_retry_ms: 0 })
+        let _ = core.step(0, .LeaseReady)
+        out.push(World {
+            core,
+            ops: [],
+            saved: [0],
+            ours: false,
+            local: 0,
+            sent: [],
+            last_started: 0,
+            last_replied: 0,
+            rivals_left: m.rivals,
+            unknowns_left: m.unknowns,
+            wrong: [],
+        })
+    }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        // One violation is enough: what follows from it says nothing new.
+        if !s.wrong.is_empty() { return }
+        if s.sent.len() < m.messages { out.push(.Deliver) }
+        if s.core.next_wakeup_ms().is_some() { out.push(.Tick) }
+        if s.ours && s.rivals_left > 0 { out.push(.Rival) }
+        if !s.ours && s.core.epoch(ACTOR).is_some() { out.push(.HearLoss) }
+        for op in s.ops {
+            out.push(.Finish { op })
+            if op is .Handle { .. } && m.failures { out.push(.Fail { op }) }
+            if op is .Commit { .. } { out.push(.ReadOnly { op }) }
+            if op is .Check { .. } && s.unknowns_left > 0 { out.push(.Fail { op }) }
+            if op is .Abort { reported, .. } && !reported { out.push(.LateReport { op }) }
+        }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        let w: World = s.clone()
+        let actor: str = ACTOR.clone()
+        match a {
+            .Deliver => {
+                w.sent.push(Sent { epoch: 0, seq: 0, finished: false, cleared: false, answered: false })
+                World.feed(mut w, m.bug, .Deliver { actor, message: Message { id: w.sent.len(), body: [] } })
+            },
+            .Tick => World.feed(mut w, m.bug, .Tick),
+            .Rival => {
+                w.rivals_left -= 1
+                w.ours = false
+                w.saved.push(w.saved[World.epoch(w)])
+            },
+            .HearLoss => {
+                let epoch = w.core.epoch(ACTOR) ?? 0
+                World.feed(mut w, m.bug, .LeaseLost { actor, epoch })
+            },
+            .Finish { op } => World.complete(mut w, m.bug, op),
+            .Fail { op } => match op {
+                .Handle { work, .. } => {
+                    World.feed(mut w, m.bug, .Returned { actor, work, result: .Failed { error: "no", timer: .None } })
+                },
+                .Check { epoch, check } => {
+                    w.unknowns_left -= 1
+                    let _ = take_op(mut w, op)
+                    World.feed(mut w, m.bug, .LeaseChecked { actor, epoch, check, verdict: .Unknown })
+                },
+                _ => return .None,
+            },
+            .ReadOnly { op } => {
+                let .Commit { work, message } = op else { return .None }
+                let _ = take_op(mut w, op)
+                World.finish(mut w, message)
+                World.feed(mut w, m.bug, .Committed { actor, work, seq: w.local })
+            },
+            .LateReport { op } => {
+                let .Abort { work, handler, .. } = op else { return .None }
+                let _ = take_op(mut w, op)
+                w.ops.push(.Abort { work, handler, reported: true })
+                World.feed(mut w, m.bug, .Returned { actor: actor.clone(), work, result: .Ok { reply: [], sends: [], timers: .None } })
+                World.feed(mut w, m.bug, .Committed { actor, work, seq: 99 })
+            },
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        for wrong in s.wrong { broken.push(verify.FailureId.invariant("exec", .Custom(wrong.text()))) }
+    }
+}
+
+// ---- The planted bugs ----
+
+priv fn plant_before(mut core: Execution, bug: GateBug, event: ExecEvent, mut out: Vec<ExecEffect>) {
+    if core.slots.is_empty() { return }
+    match bug {
+        .None | .ReleaseAtCommit | .SkipLeaseCheck => {},
+        .LateTicketJoinsCheck => {
+            if event is .LeaseChecked { verdict: .Current, .. } && core.slots[0].active.check is .Out { check, .. } {
+                let durable = core.slots[0].active.durable
+                let covers = core.slots[0].active.tickets.count { t => t.seq <= durable }
+                core.slots[0].active.check = .Out { check, covers }
+            }
+        },
+        .SuccessOnLeaseLoss => {
+            if event is .LeaseLost { .. } | .LeaseChecked { verdict: .Lost, .. } {
+                let held = core.slots[0].active.tickets.len()
+                release(mut core.slots[0], 0, held, mut out)
+            }
+        },
+        .SecondHandler => {
+            if event is .Deliver { .. } && core.slots[0].state is .Running { .. } { core.slots[0].state = .Ready }
+        },
+        .ReloadBesideHandler => core.slots[0].aborting.clear(),
+    }
+}
+
+/// Let tickets out without the gate: all of them, or those whose frame is durable.
+priv fn release_early(mut core: Execution, durable_only: bool, mut out: Vec<ExecEffect>) {
+    if core.slots.is_empty() { return }
+    let durable = core.slots[0].active.durable
+    let count = core.slots[0].active.tickets.count { t => !durable_only || t.seq <= durable }
+    core.slots[0].active.check = .None
+    release(mut core.slots[0], 0, count, mut out)
+}
+
+priv fn explore_exec(m: ExecModel) -> verify.Proof<Act> {
+    verify.spec<ExecModel, World, Act>(m).try_explore(.{ name: "exec" }).verdict
+}
+
+test "in every reachable order, one handler runs at a time and no reply leaves before its commit is safe" {
+    let space = verify.spec<ExecModel, World, Act>(ExecModel {}).explore(.{ name: "exec" })
+    // A proof over a model where nothing happens is worth nothing. Each of these must be reachable.
+    let all_saved = false
+    let answered_unsaved = false
+    let stale_frame = false
+    let waits_for_abort = false
+    let unloaded_clean = false
+    for i in 0..space.states_len() {
+        let .Some(w) = space.get_cloned(i) else { continue }
+        let answered = w.sent.count { m => m.answered }
+        if answered == 3 && w.sent.all({ m => m.cleared }) {
+            all_saved = true
+            if w.ops.is_empty() && w.core.stage(ACTOR) is .Unloaded { unloaded_clean = true }
+        }
+        if w.sent.any({ m => m.answered && m.finished && !m.cleared }) { answered_unsaved = true }
+        if w.ops.any({ op => op is .Upload { epoch, .. } && epoch < World.epoch(w) }) { stale_frame = true }
+        if w.ops.any({ op => op is .Abort { .. } }) && w.core.waiting(ACTOR) > 0 { waits_for_abort = true }
+    }
+    assert all_saved
+    assert answered_unsaved
+    assert stale_frame
+    assert waits_for_abort
+    assert unloaded_clean
+}
+
+test "the same with two takeovers and two lost checks" {
+    let _ = verify.spec<ExecModel, World, Act>(ExecModel { messages: 2, rivals: 2, unknowns: 2 }).explore(.{ name: "exec" })
+}
+
+priv fn caught(name: str, bug: GateBug, wrong: Wrong) -> verify.BreakVerdict {
+    verify.breaks(name, explore_exec(ExecModel { bug }), op: .Some("exec"), kind: .Some(.Custom(wrong.text())))
+}
+
+test "the check notices each planted bug" {
+    verify.assert_all_break([
+        caught("reply at commit", .ReleaseAtCommit, .ReplyNotDurable),
+        caught("no ownership check", .SkipLeaseCheck, .ReplyNotOwned),
+        caught("late ticket joins a check", .LateTicketJoinsCheck, .ReplyNotOwned),
+        caught("success on lease loss", .SuccessOnLeaseLoss, .ReplyNotDurable),
+        caught("second handler", .SecondHandler, .TwoHandlers),
+        caught("reload beside a handler", .ReloadBesideHandler, .TwoHandlers),
+    ])
+}

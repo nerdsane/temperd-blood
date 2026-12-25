@@ -1,0 +1,134 @@
+namespace ownership
+
+priv fn sample(name: str, status: LeaseStatus) -> Lease fails { BadActorId } {
+    Lease {
+        actor: ActorId.new(name)?,
+        holder: NodeId { node: 7, boot: 3 },
+        epoch: Epoch { n: 0x0102030405060708 },
+        status,
+        expires_ms: 1_700_000_000_123,
+    }
+}
+
+priv fn refusal(bytes: [u8]) -> Option<BadLease> {
+    let read: Result<Lease, BadLease> = try Lease.decode(bytes)
+    match read {
+        .Ok { .. } => .None,
+        .Err(why) => .Some(why),
+    }
+}
+
+test "a lease comes back as it went" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let name: str = "a${t.utf8(40)}"
+        let lease = Lease {
+            actor: ActorId.new(name) catch { BadActorId.Empty | BadActorId.TooLong => return false },
+            holder: NodeId { node: t.draw<u64>(), boot: t.draw<u64>() },
+            epoch: Epoch { n: t.draw<u64>() },
+            status: if t.bool() { .Held } else { .Released },
+            expires_ms: t.draw<u64>(),
+        }
+        let back: Result<Lease, BadLease> = try Lease.decode(lease.encode())
+        match back {
+            .Ok(got) => got == lease,
+            .Err { .. } => false,
+        }
+    }
+}
+
+test "whatever decodes encodes to the same bytes" {
+    verify.property(seed: 12, trials: 500) { mut t =>
+        // Start from a good record and overwrite a few bytes, so that many still decode.
+        let bytes: Vec<u8> = sample("actor", .Held).encode() catch { BadActorId.Empty | BadActorId.TooLong => return false }
+        for _i in 0..t.pick(4) {
+            let at: u64 = t.pick(bytes.len())
+            bytes[at] = t.pick(256).to_u8()
+        }
+        let read: Result<Lease, BadLease> = try Lease.decode(bytes)
+        match read {
+            .Ok(lease) => lease.encode() == bytes,
+            .Err { .. } => true,
+        }
+    }
+}
+
+test "the record's bytes are fixed" {
+    let bytes: Vec<u8> = sample("ab", .Released)?.encode()
+    let want: Vec<u8> = [
+        'T', 'B', 'L', '1', 1,
+        7, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0,
+        8, 7, 6, 5, 4, 3, 2, 1,
+        0x7B, 0x68, 0xE5, 0xCF, 0x8B, 0x01, 0, 0,
+        'a', 'b',
+    ]
+    assert bytes == want
+}
+
+test "damaged records are refused" {
+    let good: Vec<u8> = sample("ab", .Held)?.encode()
+    assert refusal(good).is_none()
+    assert refusal([]) == .Some(.Length)
+    assert refusal(good[0..36]) == .Some(.Length)
+    // No name at all.
+    assert refusal(good[0..37]) == .Some(.Actor)
+
+    let format: Vec<u8> = good.clone()
+    format[3] = '2'
+    assert refusal(format) == .Some(.Format)
+
+    let status: Vec<u8> = good.clone()
+    status[4] = 2
+    assert refusal(status) == .Some(.Status)
+
+    let name: Vec<u8> = good.clone()
+    name[37] = 0xFF
+    assert refusal(name) == .Some(.Actor)
+}
+
+test "lease keys are readable, and different for different actors" {
+    assert lease_key(ActorId.new("Order-17_a")?) == "leases/Order-17_a"
+    assert lease_key(ActorId.new("a/b %é")?) == "leases/a%2Fb%20%25%C3%A9"
+    assert lease_key(ActorId.new("a%2Fb")?) != lease_key(ActorId.new("a/b")?)
+}
+
+test "a name the store cannot hold a key for is refused" {
+    let empty: Result<ActorId, BadActorId> = try ActorId.new("")
+    assert empty is .Err(.Empty)
+
+    let longest: str = ""
+    for _i in 0..KEY_MAX - 7 { longest.push("x") }
+    assert lease_key(ActorId.new(longest)?).len() == KEY_MAX
+    longest.push("x")
+    let over: Result<ActorId, BadActorId> = try ActorId.new(longest)
+    assert over is .Err(.TooLong)
+}
+
+test "epochs only go up, and stop at the end" {
+    assert Epoch { n: 4 }.next() == .Some(Epoch { n: 5 })
+    assert Epoch { n: std.u64.MAX }.next().is_none()
+}
+
+test "the in-memory store checks a condition with the write it guards" {
+    let s = MemStore.new()
+    let get: StoreOp = .Get { key: "k" }
+    assert MemStore.apply(mut s, get) == .NotFound
+    assert MemStore.apply(mut s, .PutIfMatch { key: "k", etag: "v1", body: [9] }) == .NotFound
+
+    assert MemStore.apply(mut s, .PutIfAbsent { key: "k", body: [1] }) == .Ok { etag: "v1", body: [] }
+    assert MemStore.apply(mut s, .PutIfAbsent { key: "k", body: [2] }) == .PreconditionFailed
+    assert MemStore.apply(mut s, get) == .Ok { etag: "v1", body: [1] }
+
+    assert MemStore.apply(mut s, .PutIfMatch { key: "k", etag: "v1", body: [3] }) == .Ok { etag: "v2", body: [] }
+    assert MemStore.apply(mut s, .PutIfMatch { key: "k", etag: "v1", body: [4] }) == .PreconditionFailed
+    assert MemStore.apply(mut s, get) == .Ok { etag: "v2", body: [3] }
+
+    // Other keys, before and after in order, are separate objects.
+    assert MemStore.apply(mut s, .PutIfAbsent { key: "z", body: [5] }) is .Ok { .. }
+    assert MemStore.apply(mut s, .PutIfAbsent { key: "a", body: [6] }) is .Ok { .. }
+    assert MemStore.apply(mut s, get) == .Ok { etag: "v2", body: [3] }
+
+    assert MemStore.apply(mut s, .Delete { key: "k" }) is .Ok { .. }
+    assert MemStore.peek(s, "k").is_none()
+    assert MemStore.peek(s, "z") is .Some { .. }
+}

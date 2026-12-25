@@ -1,0 +1,83 @@
+namespace execution
+
+priv fn entry(minute_ms: u64, actor: str) -> EntryName {
+    EntryName { minute_ms, actor: actor.clone(), epoch: 7, sequence: 31 }
+}
+
+test "a wake key names its minute, actor, epoch and sequence" {
+    // 28 November 2026, 09:00 UTC.
+    let name = entry(1_795_856_400_000, "account-42")
+    assert wake_key(name) == "wake/2026-11-28/09/00/account-42/7-31"
+    assert parse_wake_key("wake/2026-11-28/09/00/account-42/7-31") == .Some(name)
+    assert wake_key(entry(0, "a")) == "wake/1970-01-01/00/00/a/7-31"
+    assert wake_key(entry(minute_of(MAX_DEADLINE_MS), "a")) == "wake/9999-12-31/23/59/a/7-31"
+}
+
+test "an actor's name stays one segment whatever is in it" {
+    let name = entry(0, "tenant/7 %é")
+    let key = wake_key(name)
+    assert key == "wake/1970-01-01/00/00/tenant%2F7%20%25%C3%A9/7-31"
+    assert parse_wake_key(key) == .Some(name)
+}
+
+test "a key wake_key would not write does not parse" {
+    let bad: Vec<str> = [
+        SCANNER_KEY.clone(),
+        "wake/",
+        "",
+        "other/2026-11-28/09/00/a/7-31",
+        "wake/2026-11-28/09/00/a/7-31/x",
+        "wake/2026-11-28/9/00/a/7-31",
+        "wake/2026-11-28/24/00/a/7-31",
+        "wake/2026-11-28/09/60/a/7-31",
+        "wake/2026-02-29/09/00/a/7-31",
+        "wake/2026-13-01/09/00/a/7-31",
+        "wake/2026-11-28/09/00/a/07-31",
+        "wake/2026-11-28/09/00/a/7",
+        "wake/2026-11-28/09/00/a/7-",
+        "wake/2026-11-28/09/00//7-31",
+        "wake/2026-11-28/09/00/%61/7-31",
+        "wake/2026-11-28/09/00/%2f/7-31",
+        "wake/2026-11-28/09/00/%2/7-31",
+        "wake/2026-11-28/09/00/%FF/7-31",
+    ]
+    let parsed = [key.clone() for key in bad if parse_wake_key(key).is_some()]
+    assert parsed.is_empty()
+}
+
+test "every key parses back, and key order is time order" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let actors: Vec<str> = ["a", "tenant/7", "x y", "é%", "0-0"]
+        let one = EntryName {
+            minute_ms: minute_of(t.uint_span(0, MAX_DEADLINE_MS)),
+            actor: actors[t.pick(5)].clone(),
+            epoch: t.draw<u64>(),
+            sequence: t.draw<u64>(),
+        }
+        let other = EntryName {
+            minute_ms: minute_of(t.uint_span(0, MAX_DEADLINE_MS)),
+            actor: actors[t.pick(5)].clone(),
+            epoch: 1,
+            sequence: 1,
+        }
+        let ordered = one.minute_ms == other.minute_ms
+            || (one.minute_ms < other.minute_ms) == (wake_key(one) < wake_key(other))
+        ordered && wake_key(one) < SCANNER_KEY && parse_wake_key(wake_key(one)) == .Some(one)
+    }
+}
+
+test "an entry covers a deadline in its minute or later" {
+    assert minute_of(179_999) == 120_000
+    assert covers(120_000, 120_000)
+    assert covers(120_000, 179_999)
+    assert covers(60_000, 179_999)
+    assert !covers(180_000, 179_999)
+}
+
+test "the backoff doubles from 2 s to 2 min" {
+    assert backoff_ms(0) == 2_000
+    assert backoff_ms(1) == 4_000
+    assert backoff_ms(5) == 64_000
+    assert backoff_ms(6) == 120_000
+    assert backoff_ms(std.u64.MAX) == 120_000
+}

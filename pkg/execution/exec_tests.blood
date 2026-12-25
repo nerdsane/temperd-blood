@@ -1,0 +1,352 @@
+/// The actor core one step at a time. `exec_model_tests.blood` checks every order of these steps.
+namespace execution
+
+/// A core with a lease, loaded with `a` at epoch 5 and commit 10.
+priv fn ready() -> Execution {
+    let e = Execution.new(.{})
+    let _ = e.step(0, .LeaseReady)
+    let _ = e.step(0, .Wake { actor: "a" })
+    let _ = e.step(0, .Loaded { actor: "a", work: 1, epoch: 5, seq: 10, timers: TimerChange {} })
+    e
+}
+
+priv fn deliver(mut e: Execution, id: u64) -> Vec<ExecEffect> {
+    e.step(0, .Deliver { actor: "a", message: Message { id, body: [] } })
+}
+
+priv fn start(work: u64, id: u64) -> ExecEffect {
+    .Start { actor: "a", epoch: 5, work, run: .Message { message: Message { id, body: [] } } }
+}
+
+priv fn ok(reply: str) -> RunResult {
+    .Ok { reply: std.bytes.of_str(reply), sends: [], timers: .None }
+}
+
+priv fn saved(id: u64, reply: str) -> ExecEffect {
+    .Reply { message: id, outcome: .Ok { reply: std.bytes.of_str(reply) } }
+}
+
+priv fn unknown(id: u64) -> ExecEffect { .Reply { message: id, outcome: .Unknown } }
+
+/// Run message `id` as `work` up to its local commit at `seq`.
+priv fn commit(mut e: Execution, id: u64, work: u64, seq: u64) -> Vec<ExecEffect> {
+    assert deliver(mut e, id) == [start(work, id)]
+    assert e.step(0, .Returned { actor: "a", work, result: ok("r$id") })
+        == [.Commit { actor: "a", epoch: 5, work, edit: .Keep }]
+    e.step(0, .Committed { actor: "a", work, seq })
+}
+
+// ---- Loading ----
+
+test "a message loads its actor, and waits for it" {
+    let e = Execution.new(.{})
+    assert e.step(0, .LeaseReady).is_empty()
+    assert e.stage("a") is .Unloaded
+    assert deliver(mut e, 1) == [.Load { actor: "a", work: 1 }]
+    assert e.stage("a") is .Loading
+    // A second message does not load it twice.
+    assert deliver(mut e, 2).is_empty()
+    assert e.waiting("a") == 2
+    assert e.step(0, .Loaded { actor: "a", work: 1, epoch: 5, seq: 10, timers: TimerChange {} })
+        == [.TimersLoaded { actor: "a", epoch: 5, change: TimerChange {} }, start(2, 1)]
+    assert e.stage("a") is .Running
+    assert e.epoch("a") == .Some(5)
+}
+
+test "a load that fails refuses what waited for it" {
+    let e = Execution.new(.{})
+    let _ = e.step(0, .LeaseReady)
+    let _ = deliver(mut e, 1)
+    let _ = e.step(0, .Wake { actor: "a" })
+    assert e.step(0, .LoadFailed { actor: "a", work: 1, reason: .Moved { node: 9 } })
+        == [.Refuse { message: 1, reason: .Moved { node: 9 } }, .WakeRefused { actor: "a" }]
+    assert e.stage("a") is .Unloaded
+    // The next message tries again.
+    assert deliver(mut e, 2) == [.Load { actor: "a", work: 2 }]
+}
+
+test "a node without a lease, a full node and a full mailbox refuse at once" {
+    let e = Execution.new(.{ mailbox_limit: 1, actor_limit: 1 })
+    assert deliver(mut e, 1) == [.Refuse { message: 1, reason: .NotServing }]
+    assert e.step(0, .Wake { actor: "a" }) == [.WakeRefused { actor: "a" }]
+    let _ = e.step(0, .LeaseReady)
+    let _ = deliver(mut e, 2)
+    assert deliver(mut e, 3) == [.Refuse { message: 3, reason: .MailboxFull }]
+    assert e.step(0, .Deliver { actor: "b", message: Message { id: 4, body: [] } })
+        == [.Refuse { message: 4, reason: .AtCapacity }]
+    assert e.step(0, .Wake { actor: "b" }) == [.WakeRefused { actor: "b" }]
+}
+
+// ---- Running ----
+
+test "messages run one at a time, in the order they came" {
+    let e = ready()
+    assert deliver(mut e, 1) == [start(2, 1)]
+    assert deliver(mut e, 2).is_empty()
+    assert deliver(mut e, 3).is_empty()
+    assert e.step(0, .Returned { actor: "a", work: 2, result: ok("") })
+        == [.Commit { actor: "a", epoch: 5, work: 2, edit: .Keep }]
+    // The slot is free once the commit is made. The reply is not.
+    assert e.step(0, .Committed { actor: "a", work: 2, seq: 11 })
+        == [.Persist { actor: "a", epoch: 5, seq: 11 }, start(3, 2)]
+    let _ = e.step(0, .Returned { actor: "a", work: 3, result: ok("") })
+    assert e.step(0, .Committed { actor: "a", work: 3, seq: 12 })
+        == [.Persist { actor: "a", epoch: 5, seq: 12 }, start(4, 3)]
+    assert e.held("a") == 2
+}
+
+test "actors do not wait for each other" {
+    let e = ready()
+    let _ = deliver(mut e, 1)
+    assert e.step(0, .Deliver { actor: "b", message: Message { id: 2, body: [] } }) == [.Load { actor: "b", work: 3 }]
+    assert e.step(0, .Deliver { actor: "0", message: Message { id: 3, body: [] } }) == [.Load { actor: "0", work: 4 }]
+    assert e.stage("a") is .Running
+    assert e.stage("b") is .Loading
+}
+
+test "an answer about other work changes nothing" {
+    let e = ready()
+    let _ = deliver(mut e, 1)
+    let before: Execution = e.clone()
+    assert e.step(0, .Returned { actor: "a", work: 9, result: ok("") }).is_empty()
+    assert e.step(0, .Committed { actor: "a", work: 2, seq: 11 }).is_empty()
+    assert e.step(0, .RolledBack { actor: "a", work: 2 }).is_empty()
+    assert e.step(0, .EntryStored { actor: "a", work: 2 }).is_empty()
+    assert e.step(0, .Loaded { actor: "a", work: 1, epoch: 6, seq: 0, timers: TimerChange {} }).is_empty()
+    assert e.step(0, .FrameDurable { actor: "a", epoch: 4, seq: 99 }).is_empty()
+    assert e.step(0, .LeaseLost { actor: "a", epoch: 4 }).is_empty()
+    assert e.step(0, .Unloaded { actor: "a", work: 2 }).is_empty()
+    assert e == before
+}
+
+test "a due timer and a waiting message take turns" {
+    let e = ready()
+    let timer: ExecEffect = .Start { actor: "a", epoch: 5, work: 4, run: .Timer }
+    let _ = deliver(mut e, 1)
+    let _ = deliver(mut e, 2)
+    let _ = e.step(0, .TimerDue { actor: "a", epoch: 5 })
+    let _ = e.step(0, .Returned { actor: "a", work: 2, result: ok("") })
+    assert e.step(0, .Committed { actor: "a", work: 2, seq: 10 }).contains(timer)
+    // The timer is due again, and the message still goes first.
+    let _ = e.step(0, .TimerDue { actor: "a", epoch: 5 })
+    assert e.step(0, .Returned { actor: "a", work: 4, result: .NothingDue { timers: TimerChange {} } })
+        == [.TimersObserved { actor: "a", epoch: 5, change: TimerChange {}, moving: false }, start(5, 2)]
+}
+
+test "a failed firing is retried before anything else runs" {
+    let e = ready()
+    assert e.step(0, .TimerDue { actor: "a", epoch: 5 }) == [.Start { actor: "a", epoch: 5, work: 2, run: .Timer }]
+    let _ = deliver(mut e, 1)
+    assert e.step(0, .Returned { actor: "a", work: 2, result: .Failed { error: "no", timer: .Some("t") } })
+        == [.Rollback { actor: "a", work: 2 }]
+    assert e.step(0, .RolledBack { actor: "a", work: 2 }) == [
+        .EntryAbandoned { actor: "a", epoch: 5, work: 2 },
+        .Start { actor: "a", epoch: 5, work: 3, run: .Retry { timer: "t" } },
+    ]
+}
+
+// ---- The reply gate ----
+
+test "a reply waits for its frame and then for an ownership check" {
+    let e = ready()
+    assert commit(mut e, 1, 2, 11) == [.Persist { actor: "a", epoch: 5, seq: 11 }]
+    assert e.held("a") == 1
+    assert e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 11 }) == [.CheckLease { actor: "a", epoch: 5, check: 3 }]
+    assert e.held("a") == 1
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current }) == [saved(1, "r1")]
+    assert e.held("a") == 0
+}
+
+test "what a handler sends leaves with its reply, just before it" {
+    let e = ready()
+    let _ = deliver(mut e, 1)
+    let mail = Outgoing { to: "b", body: [7] }
+    let _ = e.step(0, .Returned { actor: "a", work: 2, result: .Ok { reply: [], sends: [mail.clone()], timers: .None } })
+    assert e.step(0, .Committed { actor: "a", work: 2, seq: 11 }) == [.Persist { actor: "a", epoch: 5, seq: 11 }]
+    let _ = e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 11 })
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current })
+        == [.Send { from: "a", message: mail }, saved(1, "")]
+}
+
+test "a check frees only the replies that were durable when it began" {
+    let e = ready()
+    let _ = commit(mut e, 1, 2, 11)
+    assert e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 11 }) == [.CheckLease { actor: "a", epoch: 5, check: 3 }]
+    let _ = commit(mut e, 2, 4, 12)
+    // Durable now, but the check out was already on its way.
+    assert e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 12 }).is_empty()
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current })
+        == [saved(1, "r1"), .CheckLease { actor: "a", epoch: 5, check: 5 }]
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 5, verdict: .Current }) == [saved(2, "r2")]
+}
+
+test "one check frees every reply it covers, in order" {
+    let e = ready()
+    let _ = commit(mut e, 1, 2, 11)
+    let _ = commit(mut e, 2, 3, 12)
+    assert e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 12 }) == [.CheckLease { actor: "a", epoch: 5, check: 4 }]
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 4, verdict: .Current }) == [saved(1, "r1"), saved(2, "r2")]
+}
+
+test "a handler that wrote nothing still waits for an ownership check" {
+    let e = ready()
+    assert commit(mut e, 1, 2, 10) == [.CheckLease { actor: "a", epoch: 5, check: 3 }]
+    assert e.held("a") == 1
+}
+
+test "a check nobody could answer is tried again after a wait" {
+    let e = ready()
+    let _ = commit(mut e, 1, 2, 10)
+    assert e.step(1_000, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Unknown }).is_empty()
+    assert e.next_wakeup_ms() == .Some(1_250)
+    assert e.step(1_249, .Tick).is_empty()
+    assert e.step(1_250, .Tick) == [.CheckLease { actor: "a", epoch: 5, check: 4 }]
+    // The first check's answer turns up after all, and counts for nothing.
+    assert e.step(1_251, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current }).is_empty()
+    assert e.held("a") == 1
+}
+
+test "a handler's error goes through the gate, and the actor carries on" {
+    let e = ready()
+    let _ = commit(mut e, 1, 2, 11)
+    let _ = deliver(mut e, 2)
+    let _ = deliver(mut e, 3)
+    assert e.step(0, .Returned { actor: "a", work: 3, result: .Failed { error: "no", timer: .None } })
+        == [.Rollback { actor: "a", work: 3 }]
+    // It stands on commit 11, which it may have read and which is not durable yet.
+    assert e.step(0, .RolledBack { actor: "a", work: 3 })
+        == [.EntryAbandoned { actor: "a", epoch: 5, work: 3 }, start(4, 3)]
+    let _ = e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 11 })
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 5, verdict: .Current })
+        == [saved(1, "r1"), .Reply { message: 2, outcome: .HandlerError { error: "no" } }]
+}
+
+test "a commit that fails rolls back and says so" {
+    let e = ready()
+    let _ = deliver(mut e, 1)
+    let _ = e.step(0, .Returned { actor: "a", work: 2, result: ok("") })
+    assert e.step(0, .CommitFailed { actor: "a", work: 2, error: "disk full" }) == [.Rollback { actor: "a", work: 2 }]
+    let _ = e.step(0, .RolledBack { actor: "a", work: 2 })
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current })
+        == [.Reply { message: 1, outcome: .HandlerError { error: "disk full" } }]
+}
+
+// ---- Losing the actor ----
+
+test "losing the lease leaves held and running outcomes unknown and refuses the rest" {
+    let e = ready()
+    let _ = commit(mut e, 1, 2, 11)
+    let _ = e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 11 })
+    let _ = deliver(mut e, 2)
+    let _ = deliver(mut e, 3)
+    assert e.step(0, .LeaseLost { actor: "a", epoch: 5 }) == [
+        unknown(1),
+        unknown(2),
+        .Abort { actor: "a", work: 4 },
+        .TimersUnloaded { actor: "a", epoch: 5 },
+        .Refuse { message: 3, reason: .Fenced },
+    ]
+    assert e.epoch("a") == .None
+    // The check was on its way back with good news. It is about an epoch this node no longer has.
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current }).is_empty()
+}
+
+test "a check that finds another owner is how a node can learn it lost the actor" {
+    let e = ready()
+    let _ = commit(mut e, 1, 2, 11)
+    let _ = e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 11 })
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Lost })
+        == [unknown(1), .TimersUnloaded { actor: "a", epoch: 5 }]
+    assert e.stage("a") is .Unloaded
+}
+
+test "an actor does not load again beside a handler that has not stopped" {
+    let e = ready()
+    let _ = deliver(mut e, 1)
+    let _ = e.step(0, .LeaseLost { actor: "a", epoch: 5 })
+    assert deliver(mut e, 2).is_empty()
+    assert e.step(0, .Returned { actor: "a", work: 2, result: ok("") }).is_empty()
+    assert e.step(0, .Aborted { actor: "a", work: 2 }) == [.Load { actor: "a", work: 3 }]
+}
+
+test "a stopped node drops every actor and serves nothing until it has a lease again" {
+    let e = ready()
+    let _ = commit(mut e, 1, 2, 11)
+    let _ = e.step(0, .Deliver { actor: "b", message: Message { id: 2, body: [] } })
+    assert e.step(0, .Stopped) == [
+        unknown(1),
+        .TimersUnloaded { actor: "a", epoch: 5 },
+        .Abort { actor: "b", work: 3 },
+        .Refuse { message: 2, reason: .NotServing },
+    ]
+    assert deliver(mut e, 3) == [.Refuse { message: 3, reason: .NotServing }]
+    let _ = e.step(0, .LeaseReady)
+    assert deliver(mut e, 4) == [.Load { actor: "a", work: 4 }]
+}
+
+// ---- Unloading ----
+
+test "an actor unloads after its idle time and is forgotten" {
+    let e = ready()
+    assert e.next_wakeup_ms() == .Some(300_000)
+    assert e.step(299_999, .Tick).is_empty()
+    assert e.step(300_000, .Tick) == [.Unload { actor: "a", epoch: 5, work: 2 }]
+    assert e.stage("a") is .Unloading
+    assert e.step(300_001, .Unloaded { actor: "a", work: 2 }) == [.TimersUnloaded { actor: "a", epoch: 5 }]
+    assert e.stage("a") is .Unloaded
+    assert e.next_wakeup_ms() == .None
+}
+
+test "an actor with a handler running or a reply held does not unload" {
+    let e = ready()
+    let _ = deliver(mut e, 1)
+    let late: u64 = 10_000_000
+    assert e.step(late, .Tick).is_empty()
+    let _ = e.step(late, .Returned { actor: "a", work: 2, result: ok("") })
+    assert e.step(late, .Tick).is_empty()
+    let _ = e.step(0, .Committed { actor: "a", work: 2, seq: 11 })
+    assert e.next_wakeup_ms() == .None
+    assert e.step(late, .Tick).is_empty()
+    let _ = e.step(late, .FrameDurable { actor: "a", epoch: 5, seq: 11 })
+    assert e.step(late, .Tick).is_empty()
+    // Its idle time starts when the reply leaves.
+    let _ = e.step(late, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current })
+    assert e.next_wakeup_ms() == .Some(late + 300_000)
+}
+
+test "a message that comes during an unload loads the actor again" {
+    let e = ready()
+    let _ = e.step(300_000, .Tick)
+    assert deliver(mut e, 1).is_empty()
+    assert e.step(300_001, .Unloaded { actor: "a", work: 2 })
+        == [.TimersUnloaded { actor: "a", epoch: 5 }, .Load { actor: "a", work: 3 }]
+}
+
+// ---- Wake entries ----
+
+test "a commit that needs a new wake entry waits until the bucket has it" {
+    let e = ready()
+    let change = TimerChange { earliest_ms: .Some(60_000), current: .None }
+    let _ = deliver(mut e, 1)
+    assert e.step(0, .Returned { actor: "a", work: 2, result: .Ok { reply: [], sends: [], timers: .Some(change.clone()) } })
+        == [.PlanEntry { actor: "a", epoch: 5, work: 2, change, moving: false }]
+    let edit: EntryEdit = .Set { key: "k" }
+    assert e.step(0, .Planned { actor: "a", work: 2, edit: edit.clone(), retire: ["old"], wait: true }).is_empty()
+    assert e.step(0, .EntryStored { actor: "a", work: 2 }) == [.Commit { actor: "a", epoch: 5, work: 2, edit }]
+    assert e.step(0, .Committed { actor: "a", work: 2, seq: 11 }) == [
+        .TimersCommitted { actor: "a", epoch: 5, change: TimerChange { earliest_ms: .Some(60_000), current: .Some("k") } },
+        .Persist { actor: "a", epoch: 5, seq: 11 },
+    ]
+    // The entry it replaced goes only once the gate opens.
+    let _ = e.step(0, .FrameDurable { actor: "a", epoch: 5, seq: 11 })
+    assert e.step(0, .LeaseChecked { actor: "a", epoch: 5, check: 3, verdict: .Current })
+        == [saved(1, ""), .RetireEntries { entries: ["old"] }]
+}
+
+test "a run whose wake entry cannot be stored rolls back" {
+    let e = ready()
+    let _ = deliver(mut e, 1)
+    let _ = e.step(0, .Returned { actor: "a", work: 2, result: .Ok { reply: [], sends: [], timers: .Some(TimerChange {}) } })
+    let _ = e.step(0, .Planned { actor: "a", work: 2, edit: .Keep, retire: [], wait: true })
+    assert e.step(0, .EntryFailed { actor: "a", work: 2 }) == [.Rollback { actor: "a", work: 2 }]
+}

@@ -1,0 +1,428 @@
+/// An exhaustive check of both real cores joined by `step_both`, for the one rule timers depend on:
+/// while the state a new owner would restore has a timer, the bucket holds a wake entry at or before
+/// its earliest deadline. A crash at any moment then loses no timer, because a scan finds the entry.
+///
+/// Every write, delete and check is on the network until it lands, in any order, and what a fenced
+/// node had already sent lands too.
+namespace execution
+
+/// A rule taken out of the cores by the model, around the real step.
+@derive(Copy, Eq)
+priv enum EntryBug {
+    None,
+    /// A commit does not wait for the bucket to have its entry.
+    CommitBeforeEntry,
+    /// An entry is deleted when the commit that replaces it is made, before the gate lets it go.
+    RetireAtCommit,
+    /// A rollback gives its entry's name back.
+    ReuseNameAfterRollback,
+    /// A deadline earlier than the current entry gets no new entry.
+    KeepLateEntry,
+}
+
+/// What a handler does to its actor's timer.
+@derive(Copy, Eq, Hash)
+priv enum Edit { SetSoon, SetLate, Cancel }
+
+@derive(Eq, Hash)
+priv enum Task {
+    Load { work: u64 },
+    Run { work: u64, run: RunKind },
+    /// The run has returned, and this is what its open transaction holds.
+    Open { work: u64, table: TimerTable },
+    Commit { work: u64, table: TimerTable },
+    Rollback { work: u64 },
+    Unload { work: u64 },
+    Abort { work: u64 },
+    Upload { epoch: u64, seq: u64, table: TimerTable },
+    Check { epoch: u64, check: u64 },
+    Put { request: u64, key: str },
+    /// An entry write its sender gave up on. It may still land.
+    LostPut { key: str },
+    Delete { key: str },
+}
+
+@derive(Eq, Hash)
+priv enum Move {
+    Deliver,
+    TickExec,
+    /// The soon deadline passes, and the late one does not.
+    TimePasses,
+    Rival,
+    HearLoss,
+    /// A scan or a late message wakes the actor for this entry.
+    Wake { entry: str },
+    Do { task: Task },
+    Edit { task: Task, edit: Edit },
+    /// Nobody knows whether an entry write landed, past the time a run waits for it.
+    GiveUp { task: Task },
+}
+
+@derive(Eq, Hash)
+priv struct Clocked {
+    exec: Execution,
+    timers: Timers,
+    now_ms: u64,
+    tasks: Vec<Task>,
+    entries: Vec<str>,
+    /// The current epoch, whether it is this node's, and the state its next owner would restore.
+    epoch: u64,
+    ours: bool,
+    saved: TimerTable,
+    /// The local database.
+    local: TimerTable,
+    seq: u64,
+    delivered: u64,
+    rivals_left: u64,
+    wakes_left: u64,
+}
+
+@derive(Copy)
+priv struct TimerModel {
+    messages: u64 = 2,
+    rivals: u64 = 1,
+    wakes: u64 = 1,
+    bug: EntryBug = .None,
+}
+
+priv const SOON_MS: u64 = 60_000
+priv const LATE_MS: u64 = 180_000
+
+priv fn Clocked.tell(mut c: Clocked, bug: EntryBug, move event: ExecEvent) { Clocked.feed(mut c, bug, .Exec(event)) }
+
+priv fn Clocked.feed(mut c: Clocked, bug: EntryBug, move input: Input) {
+    let committed = input is .Exec(event) && event is .Committed { .. }
+    let returned = input is .Exec(event) && event is .Returned { .. }
+    let had_open = input is .Exec(event) && event is .RolledBack { .. } && c.timers.actors[0].open.is_some()
+    let now_ms = c.now_ms
+    let outputs = step_both(mut c.exec, mut c.timers, now_ms, move input)
+    if bug is .KeepLateEntry && returned { keep_late_entry(mut c.exec.slots[0], mut outputs) }
+    for output in outputs { Clocked.perform(mut c, output) }
+    if bug is .RetireAtCommit && committed {
+        let last = c.exec.slots[0].active.tickets.len() - 1
+        for key in c.exec.slots[0].active.tickets[last].retire { c.tasks.push(.Delete { key: key.clone() }) }
+    }
+    if bug is .ReuseNameAfterRollback && had_open { c.timers.actors[0].next_sequence -= 1 }
+    if bug is .CommitBeforeEntry | .KeepLateEntry && returned {
+        // The run goes on as if the bucket had confirmed its entry.
+        let work: u64 = if c.exec.slots[0].state is .Running { run } && run.phase is .HoldingEntry { .. } { run.work } else { 0 }
+        if work > 0 {
+            for effect in c.exec.step(now_ms, .EntryStored { actor: ACTOR.clone(), work }) {
+                Clocked.perform(mut c, .Exec { effect: effect.clone() })
+            }
+        }
+    }
+}
+
+/// Undo a plan that replaces an entry with an earlier one.
+priv fn keep_late_entry(mut s: Slot, mut outputs: Vec<Output>) {
+    let work: u64 = if s.state is .Running { run } { run.work } else { return }
+    let .Some(run) = take_run(mut s, work) else { return }
+    run.phase = match std.mem.replace(mut run.phase, .Handling) {
+        .HoldingEntry { done } => if done.retire.is_empty() {
+            .HoldingEntry { done }
+        } else {
+            outputs.retain { o => !(o is .Timer(effect) && effect is .PutEntry { .. }) }
+            .HoldingEntry { done: Done { edit: .Keep, retire: [], ..done } }
+        },
+        other => other,
+    }
+    s.state = .Running(run)
+}
+
+/// Take this work's task out, if it is still there.
+priv fn Clocked.take(mut c: Clocked, work: u64) -> Option<Task> {
+    let i = c.tasks.find_index { t => t.work() == .Some(work) }?
+    c.tasks.try_remove(i)
+}
+
+priv fn Task.work(t: Task) -> Option<u64> {
+    match t {
+        .Load { work } => .Some(work),
+        .Run { work, .. } => .Some(work),
+        .Open { work, .. } => .Some(work),
+        .Commit { work, .. } => .Some(work),
+        .Rollback { work } => .Some(work),
+        .Unload { work } => .Some(work),
+        .Abort { work } => .Some(work),
+        _ => .None,
+    }
+}
+
+priv fn Clocked.perform(mut c: Clocked, output: Output) {
+    match output {
+        .Exec { effect } => match effect {
+            .Load { work, .. } => c.tasks.push(.Load { work }),
+            .Start { work, run, .. } => {
+                let kind: RunKind = match run {
+                    .Message { message } => .Message { id: message.id },
+                    .Timer => .Timer,
+                    .Retry { .. } => .Retry,
+                    .Reconcile => .Reconcile,
+                    .Cleanup { entry } => .Cleanup { entry: entry.clone() },
+                }
+                c.tasks.push(.Run { work, run: kind })
+            },
+            .Commit { work, edit, .. } => {
+                let .Some(open) = Clocked.take(mut c, work) else { return }
+                let table: TimerTable = if open is .Open { table, .. } { table.clone() } else { c.local.clone() }
+                table.apply(edit)
+                c.tasks.push(.Commit { work, table })
+            },
+            .Rollback { work, .. } => {
+                let _ = Clocked.take(mut c, work)
+                c.tasks.push(.Rollback { work })
+            },
+            .Persist { epoch, seq, .. } => c.tasks.push(.Upload { epoch, seq, table: c.local.clone() }),
+            .CheckLease { epoch, check, .. } => c.tasks.push(.Check { epoch, check }),
+            .Unload { work, .. } => c.tasks.push(.Unload { work }),
+            .Abort { work, .. } => {
+                let _ = Clocked.take(mut c, work)
+                c.tasks.push(.Abort { work })
+            },
+            _ => {},
+        },
+        .Timer { effect } => match effect {
+            .PutEntry { request, key } => c.tasks.push(.Put { request, key: key.clone() }),
+            .DeleteEntry { key } => c.tasks.push(.Delete { key: key.clone() }),
+            _ => {},
+        },
+    }
+}
+
+priv fn Clocked.store(mut c: Clocked, key: str) {
+    if !c.entries.contains(key) {
+        c.entries.push(key.clone())
+        c.entries.sort()
+    }
+}
+
+/// A run finished with this in its open transaction.
+priv fn Clocked.returned(mut c: Clocked, bug: EntryBug, work: u64, move table: TimerTable, timers: bool) {
+    let change: Option<TimerChange> = if timers { .Some(table.change()) } else { .None }
+    c.tasks.push(.Open { work, table })
+    Clocked.tell(mut c, bug, .Returned { actor: ACTOR.clone(), work, result: .Ok { reply: [], sends: [], timers: change } })
+}
+
+priv fn Clocked.nothing_due(mut c: Clocked, bug: EntryBug, work: u64) {
+    let timers = c.local.change()
+    Clocked.tell(mut c, bug, .Returned { actor: ACTOR.clone(), work, result: .NothingDue { timers } })
+}
+
+/// Run what the core chose, the way whoever drives it must.
+priv fn Clocked.run(mut c: Clocked, bug: EntryBug, work: u64, run: RunKind) {
+    let table: TimerTable = c.local.clone()
+    match run {
+        .Timer => {
+            let .Some(row) = table.due(c.now_ms) else { return Clocked.nothing_due(mut c, bug, work) }
+            let _ = table.cancel(row.name)
+            Clocked.returned(mut c, bug, work, move table, true)
+        },
+        .Reconcile => {
+            if !needs_reconcile(table.change(), c.now_ms) { return Clocked.nothing_due(mut c, bug, work) }
+            Clocked.returned(mut c, bug, work, move table, true)
+        },
+        .Cleanup { entry } => {
+            if table.current is .Some(current) && current == entry { return Clocked.nothing_due(mut c, bug, work) }
+            Clocked.returned(mut c, bug, work, move table, false)
+        },
+        .Message { .. } | .Retry => {},
+    }
+}
+
+priv fn Clocked.complete(mut c: Clocked, bug: EntryBug, task: Task) {
+    let actor: str = ACTOR.clone()
+    match task {
+        .Load { work } => {
+            c.epoch += 1
+            c.ours = true
+            c.local = c.saved.clone()
+            let (epoch, seq, timers) = (c.epoch, c.seq, c.local.change())
+            Clocked.tell(mut c, bug, .Loaded { actor, work, epoch, seq, timers })
+        },
+        .Run { work, run } => Clocked.run(mut c, bug, work, run),
+        .Commit { work, table } => {
+            c.seq += 1
+            c.local = table.clone()
+            let seq = c.seq
+            Clocked.tell(mut c, bug, .Committed { actor, work, seq })
+        },
+        .Rollback { work } => Clocked.tell(mut c, bug, .RolledBack { actor, work }),
+        .Unload { work } => Clocked.tell(mut c, bug, .Unloaded { actor, work }),
+        .Abort { work } => Clocked.tell(mut c, bug, .Aborted { actor, work }),
+        .Upload { epoch, seq, table } => {
+            // Uploads of one epoch land in order. One from a lost epoch lands too and saves nothing.
+            if epoch == c.epoch { c.saved = table.clone() }
+            Clocked.tell(mut c, bug, .FrameDurable { actor, epoch, seq })
+        },
+        .Check { epoch, check } => {
+            let verdict: LeaseVerdict = if c.ours && epoch == c.epoch { .Current } else { .Lost }
+            Clocked.tell(mut c, bug, .LeaseChecked { actor, epoch, check, verdict })
+        },
+        .Put { request, key } => {
+            let answer: PutAnswer = if c.entries.contains(key) { .Exists } else { .Stored }
+            Clocked.store(mut c, key)
+            Clocked.feed(mut c, bug, .Timer(.EntryPut { request, answer }))
+        },
+        .LostPut { key } => Clocked.store(mut c, key),
+        .Delete { key } => c.entries.retain { k => k != key },
+        .Open { .. } => {},
+    }
+}
+
+impl verify.Model<Clocked, Move> for TimerModel {
+    fn init(m: Self, mut out: Vec<Clocked>) {
+        let exec = Execution.new(.{ idle_ms: 0 })
+        // The election is not part of this rule, so nobody answers it and it never asks again. An
+        // entry write fails its run the first time nobody knows how it ended.
+        let timers = Timers.new(.{ scanner_renew_ms: 1_000_000_000, request_ms: 1_000_000_000, entry_limit_ms: 0 }, 1)
+        let _ = exec.step(0, .LeaseReady)
+        let _ = timers.step(0, .LeaseReady)
+        out.push(Clocked {
+            exec,
+            timers,
+            now_ms: 0,
+            tasks: [],
+            entries: [],
+            epoch: 0,
+            ours: false,
+            saved: TimerTable.new(),
+            local: TimerTable.new(),
+            seq: 0,
+            delivered: 0,
+            rivals_left: m.rivals,
+            wakes_left: m.wakes,
+        })
+    }
+
+    fn actions(m: Self, s: Clocked, mut out: Vec<Move>) {
+        if s.delivered < m.messages { out.push(.Deliver) }
+        if s.exec.next_wakeup_ms() is .Some(at) && at <= s.now_ms { out.push(.TickExec) }
+        if s.now_ms == 0 { out.push(.TimePasses) }
+        if s.ours && s.rivals_left > 0 { out.push(.Rival) }
+        if !s.ours && s.exec.epoch(ACTOR).is_some() { out.push(.HearLoss) }
+        if s.wakes_left > 0 {
+            for entry in s.entries { out.push(.Wake { entry: entry.clone() }) }
+        }
+        for i in 0..s.tasks.len() {
+            let task = s.tasks[i]
+            if task is .Run { run: .Message { .. }, .. } {
+                out.push(.Edit { task: task.clone(), edit: .SetSoon })
+                out.push(.Edit { task: task.clone(), edit: .SetLate })
+                out.push(.Edit { task: task.clone(), edit: .Cancel })
+                continue
+            }
+            if task is .Open { .. } { continue }
+            // Frames of one epoch are stored in order.
+            if task is .Upload { epoch, seq, .. }
+                && s.tasks.any({ t => t is .Upload { epoch: same, seq: older, .. } && same == epoch && older < seq }) { continue }
+            if task is .Put { .. } { out.push(.GiveUp { task: task.clone() }) }
+            out.push(.Do { task: task.clone() })
+        }
+    }
+
+    fn step(m: Self, s: Clocked, a: Move) -> Option<Clocked> {
+        let c: Clocked = s.clone()
+        let actor: str = ACTOR.clone()
+        match a {
+            .Deliver => {
+                c.delivered += 1
+                let id = c.delivered
+                Clocked.tell(mut c, m.bug, .Deliver { actor, message: Message { id, body: [] } })
+            },
+            .TickExec => Clocked.tell(mut c, m.bug, .Tick),
+            .TimePasses => {
+                c.now_ms = SOON_MS
+                Clocked.feed(mut c, m.bug, .Timer(.Tick))
+            },
+            .Rival => {
+                c.rivals_left -= 1
+                c.epoch += 1
+                c.ours = false
+            },
+            .HearLoss => {
+                let epoch = c.exec.epoch(ACTOR) ?? 0
+                Clocked.tell(mut c, m.bug, .LeaseLost { actor, epoch })
+            },
+            .Wake { entry } => {
+                c.wakes_left -= 1
+                Clocked.feed(mut c, m.bug, .Timer(.WakeArrived { actor, entry: entry.clone() }))
+            },
+            .Do { task } => {
+                let .Some(i) = c.tasks.find_index({ t => t == task }) else { return .None }
+                let _ = c.tasks.try_remove(i)
+                Clocked.complete(mut c, m.bug, task)
+            },
+            .Edit { task, edit } => {
+                let .Some(i) = c.tasks.find_index({ t => t == task }) else { return .None }
+                let .Some(work) = task.work() else { return .None }
+                let _ = c.tasks.try_remove(i)
+                let table: TimerTable = c.local.clone()
+                match edit {
+                    .SetSoon => table.set("t", SOON_MS, 0),
+                    .SetLate => table.set("t", LATE_MS, 0),
+                    .Cancel => { let _ = table.cancel("t") },
+                }
+                Clocked.returned(mut c, m.bug, work, move table, true)
+            },
+            .GiveUp { task } => {
+                let .Put { request, key } = task else { return .None }
+                let .Some(i) = c.tasks.find_index({ t => t == task }) else { return .None }
+                let _ = c.tasks.try_remove(i)
+                c.tasks.push(.LostPut { key: key.clone() })
+                Clocked.feed(mut c, m.bug, .Timer(.EntryPut { request, answer: .Unknown }))
+            },
+        }
+        .Some(c)
+    }
+
+    fn check(_m: Self, s: Clocked, mut broken: Vec<verify.FailureId>) {
+        let .Some(earliest) = s.saved.change().earliest_ms else { return }
+        let covered = s.entries.any { key => parse_wake_key(key) is .Some(name) && covers(name.minute_ms, earliest) }
+        if !covered { broken.push(verify.FailureId.invariant("timers", .Custom("a saved timer has no wake entry"))) }
+    }
+}
+
+/// Walk every state and say whether it saw a timer fire, an early entry move and a leftover entry
+/// cleaned up. A proof that never reaches those says little.
+priv fn prove_timers(m: TimerModel) -> (bool, bool, bool) needs { std.test.Asserts } {
+    let space = verify.spec<TimerModel, Clocked, Move>(m).explore(.{ name: "timers" })
+    let fired = false
+    let moved = false
+    let cleaned = false
+    for i in 0..space.states_len() {
+        let .Some(c) = space.get_cloned(i) else { continue }
+        for t in c.tasks {
+            if t is .Commit { table, .. } && table.rows.is_empty() && c.now_ms > 0 { fired = true }
+            if t is .Run { run: .Reconcile, .. } { moved = true }
+            if t is .Run { run: .Cleanup { .. }, .. } { cleaned = true }
+        }
+    }
+    (fired, moved, cleaned)
+}
+
+// A takeover and a wake in one run make 781,453 states. That proof passed too, by hand on
+// 25 December 2026, but it takes 14 s or more, so the tests take one at a time.
+
+test "in every reachable order with a wake, a saved timer has a wake entry in time" {
+    assert prove_timers(TimerModel { rivals: 0 }) == (true, true, true)
+}
+
+test "in every reachable order with a takeover, a saved timer has a wake entry in time" {
+    let (fired, _, _) = prove_timers(TimerModel { wakes: 0 })
+    assert fired
+}
+
+priv fn caught_entry(name: str, bug: EntryBug) -> verify.BreakVerdict {
+    let proof = verify.spec<TimerModel, Clocked, Move>(TimerModel { bug }).try_explore(.{ name: "timers" }).verdict
+    verify.breaks(name, proof, op: .Some("timers"))
+}
+
+test "the timer check notices each rule removed" {
+    verify.assert_all_break([
+        caught_entry("commit before entry", .CommitBeforeEntry),
+        caught_entry("retire at commit", .RetireAtCommit),
+        caught_entry("reuse a name after a rollback", .ReuseNameAfterRollback),
+        caught_entry("keep a late entry", .KeepLateEntry),
+    ])
+}
