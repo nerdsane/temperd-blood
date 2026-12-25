@@ -18,6 +18,8 @@ priv enum EntryBug {
     ReuseNameAfterRollback,
     /// A deadline earlier than the current entry gets no new entry.
     KeepLateEntry,
+    /// A load counts what it restored as stored under the new epoch.
+    TrustRestored,
 }
 
 /// What a handler does to its actor's timer.
@@ -35,6 +37,8 @@ priv enum Task {
     Unload { work: u64 },
     Abort { work: u64 },
     Upload { epoch: u64, seq: u64, table: TimerTable },
+    /// The snapshot another owner took of what it restored. It may land after that owner died.
+    RivalSnapshot { epoch: u64, table: TimerTable },
     Check { epoch: u64, check: u64 },
     Put { request: u64, key: str },
     /// An entry write its sender gave up on. It may still land.
@@ -65,10 +69,10 @@ priv struct Clocked {
     now_ms: u64,
     tasks: Vec<Task>,
     entries: Vec<str>,
-    /// The current epoch, whether it is this node's, and the state its next owner would restore.
+    /// The current epoch, whether it is this node's, and what each epoch has stored.
     epoch: u64,
     ours: bool,
-    saved: TimerTable,
+    saved: Vec<Option<TimerTable>>,
     /// The local database.
     local: TimerTable,
     seq: u64,
@@ -82,6 +86,9 @@ priv struct TimerModel {
     messages: u64 = 2,
     rivals: u64 = 1,
     wakes: u64 = 1,
+    /// Only the first message's late timer and then the second's early one, and no lost entry write.
+    /// It keeps a long story short enough to search.
+    narrow: bool = false,
     bug: EntryBug = .None,
 }
 
@@ -90,13 +97,25 @@ priv const LATE_MS: u64 = 180_000
 
 priv fn Clocked.tell(mut c: Clocked, bug: EntryBug, move event: ExecEvent) { Clocked.feed(mut c, bug, .Exec(event)) }
 
+/// What the next owner would restore: the table of the newest epoch that has stored one.
+priv fn Clocked.restorable(c: Clocked) -> Option<TimerTable> {
+    let found: Option<TimerTable> = .None
+    for t in c.saved { if t.is_some() { found = t.clone() } }
+    found
+}
+
 priv fn Clocked.feed(mut c: Clocked, bug: EntryBug, move input: Input) {
     let committed = input is .Exec(event) && event is .Committed { .. }
     let returned = input is .Exec(event) && event is .Returned { .. }
+    let loaded = input is .Exec(event) && event is .Loaded { .. }
     let had_open = input is .Exec(event) && event is .RolledBack { .. } && c.timers.actors[0].open.is_some()
     let now_ms = c.now_ms
     let outputs = step_both(mut c.exec, mut c.timers, now_ms, move input)
     if bug is .KeepLateEntry && returned { keep_late_entry(mut c.exec.slots[0], mut outputs) }
+    if bug is .TrustRestored && loaded {
+        c.exec.slots[0].active.durable = c.exec.slots[0].active.committed
+        outputs.retain { o => !(o is .Exec(effect) && effect is .Persist { .. }) }
+    }
     for output in outputs { Clocked.perform(mut c, output) }
     if bug is .RetireAtCommit && committed {
         let last = c.exec.slots[0].active.tickets.len() - 1
@@ -201,7 +220,7 @@ priv fn Clocked.store(mut c: Clocked, key: str) {
 priv fn Clocked.returned(mut c: Clocked, bug: EntryBug, work: u64, move table: TimerTable, timers: bool) {
     let change: Option<TimerChange> = if timers { .Some(table.change()) } else { .None }
     c.tasks.push(.Open { work, table })
-    Clocked.tell(mut c, bug, .Returned { actor: ACTOR.clone(), work, result: .Ok { reply: [], sends: [], timers: change } })
+    Clocked.tell(mut c, bug, .Returned { actor: ACTOR.clone(), work, result: .Ok { reply: [], sends: [], timers: change, timer: .None } })
 }
 
 priv fn Clocked.nothing_due(mut c: Clocked, bug: EntryBug, work: u64) {
@@ -236,13 +255,17 @@ priv fn Clocked.complete(mut c: Clocked, bug: EntryBug, task: Task) {
         .Load { work } => {
             c.epoch += 1
             c.ours = true
-            c.local = c.saved.clone()
-            let (epoch, seq, timers) = (c.epoch, c.seq, c.local.change())
+            c.saved.push(.None)
+            let restored = Clocked.restorable(c)
+            let seq = if restored.is_some() { c.seq } else { 0 }
+            c.local = restored ?? TimerTable.new()
+            let (epoch, timers) = (c.epoch, c.local.change())
             Clocked.tell(mut c, bug, .Loaded { actor, work, epoch, seq, timers })
         },
         .Run { work, run } => Clocked.run(mut c, bug, work, run),
         .Commit { work, table } => {
-            c.seq += 1
+            // A run that changed nothing, such as a cleanup, leaves the database where it was.
+            if table != c.local { c.seq += 1 }
             c.local = table.clone()
             let seq = c.seq
             Clocked.tell(mut c, bug, .Committed { actor, work, seq })
@@ -251,10 +274,12 @@ priv fn Clocked.complete(mut c: Clocked, bug: EntryBug, task: Task) {
         .Unload { work } => Clocked.tell(mut c, bug, .Unloaded { actor, work }),
         .Abort { work } => Clocked.tell(mut c, bug, .Aborted { actor, work }),
         .Upload { epoch, seq, table } => {
-            // Uploads of one epoch land in order. One from a lost epoch lands too and saves nothing.
-            if epoch == c.epoch { c.saved = table.clone() }
+            // Uploads of one epoch land in order. One from a lost epoch lands too, and counts until a
+            // later epoch has stored something.
+            c.saved[epoch] = .Some(table.clone())
             Clocked.tell(mut c, bug, .FrameDurable { actor, epoch, seq })
         },
+        .RivalSnapshot { epoch, table } => { c.saved[epoch] = .Some(table.clone()) },
         .Check { epoch, check } => {
             let verdict: LeaseVerdict = if c.ours && epoch == c.epoch { .Current } else { .Lost }
             Clocked.tell(mut c, bug, .LeaseChecked { actor, epoch, check, verdict })
@@ -286,7 +311,7 @@ impl verify.Model<Clocked, Move> for TimerModel {
             entries: [],
             epoch: 0,
             ours: false,
-            saved: TimerTable.new(),
+            saved: [.None],
             local: TimerTable.new(),
             seq: 0,
             delivered: 0,
@@ -306,7 +331,11 @@ impl verify.Model<Clocked, Move> for TimerModel {
         }
         for i in 0..s.tasks.len() {
             let task = s.tasks[i]
-            if task is .Run { run: .Message { .. }, .. } {
+            if task is .Run { run: .Message { id }, .. } {
+                if m.narrow {
+                    out.push(.Edit { task: task.clone(), edit: if id == 1 { .SetLate } else { .SetSoon } })
+                    continue
+                }
                 out.push(.Edit { task: task.clone(), edit: .SetSoon })
                 out.push(.Edit { task: task.clone(), edit: .SetLate })
                 out.push(.Edit { task: task.clone(), edit: .Cancel })
@@ -316,7 +345,7 @@ impl verify.Model<Clocked, Move> for TimerModel {
             // Frames of one epoch are stored in order.
             if task is .Upload { epoch, seq, .. }
                 && s.tasks.any({ t => t is .Upload { epoch: same, seq: older, .. } && same == epoch && older < seq }) { continue }
-            if task is .Put { .. } { out.push(.GiveUp { task: task.clone() }) }
+            if task is .Put { .. } && !m.narrow { out.push(.GiveUp { task: task.clone() }) }
             out.push(.Do { task: task.clone() })
         }
     }
@@ -339,6 +368,8 @@ impl verify.Model<Clocked, Move> for TimerModel {
                 c.rivals_left -= 1
                 c.epoch += 1
                 c.ours = false
+                if Clocked.restorable(c) is .Some(table) { c.tasks.push(.RivalSnapshot { epoch: c.epoch, table }) }
+                c.saved.push(.None)
             },
             .HearLoss => {
                 let epoch = c.exec.epoch(ACTOR) ?? 0
@@ -377,7 +408,8 @@ impl verify.Model<Clocked, Move> for TimerModel {
     }
 
     fn check(_m: Self, s: Clocked, mut broken: Vec<verify.FailureId>) {
-        let .Some(earliest) = s.saved.change().earliest_ms else { return }
+        let .Some(table) = Clocked.restorable(s) else { return }
+        let .Some(earliest) = table.change().earliest_ms else { return }
         let covered = s.entries.any { key => parse_wake_key(key) is .Some(name) && covers(name.minute_ms, earliest) }
         if !covered { broken.push(verify.FailureId.invariant("timers", .Custom("a saved timer has no wake entry"))) }
     }
@@ -401,8 +433,8 @@ priv fn prove_timers(m: TimerModel) -> (bool, bool, bool) needs { std.test.Asser
     (fired, moved, cleaned)
 }
 
-// A takeover and a wake in one run make 781,453 states. That proof passed too, by hand on
-// 25 December 2026, but it takes 14 s or more, so the tests take one at a time.
+// A takeover and a wake in one run make 1,552,328 states. That proof passed too, by hand on
+// 25 December 2026, but it takes 39 s, so the tests take one at a time, or both on a narrow model.
 
 test "in every reachable order with a wake, a saved timer has a wake entry in time" {
     assert prove_timers(TimerModel { rivals: 0 }) == (true, true, true)
@@ -413,9 +445,13 @@ test "in every reachable order with a takeover, a saved timer has a wake entry i
     assert fired
 }
 
-priv fn caught_entry(name: str, bug: EntryBug) -> verify.BreakVerdict {
-    let proof = verify.spec<TimerModel, Clocked, Move>(TimerModel { bug }).try_explore(.{ name: "timers" }).verdict
+priv fn caught_entry(name: str, bug: EntryBug, narrow: bool = false) -> verify.BreakVerdict {
+    let proof = verify.spec<TimerModel, Clocked, Move>(TimerModel { narrow, bug }).try_explore(.{ name: "timers" }).verdict
     verify.breaks(name, proof, op: .Some("timers"))
+}
+
+test "in every reachable order with a takeover and a wake, two set timers have their wake entry in time" {
+    let _ = prove_timers(TimerModel { narrow: true })
 }
 
 test "the timer check notices each rule removed" {
@@ -424,5 +460,6 @@ test "the timer check notices each rule removed" {
         caught_entry("retire at commit", .RetireAtCommit),
         caught_entry("reuse a name after a rollback", .ReuseNameAfterRollback),
         caught_entry("keep a late entry", .KeepLateEntry),
+        caught_entry("trust restored state", .TrustRestored, true),
     ])
 }

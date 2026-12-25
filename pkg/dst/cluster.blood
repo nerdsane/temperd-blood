@@ -73,6 +73,8 @@ pub struct Report {
     pub unknowns: u64 = 0,
     /// Scheduled credits that were paid.
     pub timers_fired: u64 = 0,
+    /// Transfers from one account to another that arrived.
+    pub transfers: u64 = 0,
     /// The first broken rule, with the step that broke it.
     pub violation: Option<str> = .None,
 }
@@ -81,7 +83,7 @@ pub struct Report {
 
 /// SplitMix64. Each kind of choice has its own stream, so a change to one moves no other.
 @derive(Copy)
-priv struct Dice { state: u64 }
+struct Dice { state: u64 }
 
 @overflow(wrap)
 priv fn Dice.new(seed: u64, stream: str) -> Dice {
@@ -91,7 +93,7 @@ priv fn Dice.new(seed: u64, stream: str) -> Dice {
 }
 
 @overflow(wrap)
-priv fn Dice.next(mut d: Dice) -> u64 {
+fn Dice.next(mut d: Dice) -> u64 {
     d.state += 0x9E37_79B9_7F4A_7C15
     let z = d.state
     z = (z ^ z >> 30) * 0xBF58_476D_1CE4_E5B9
@@ -102,7 +104,7 @@ priv fn Dice.next(mut d: Dice) -> u64 {
 /// A number from `lo` to `hi`, both included.
 priv fn Dice.span(mut d: Dice, lo: u64, hi: u64) -> u64 { lo + d.next() % (hi - lo + 1) }
 
-priv fn Dice.permille(mut d: Dice, rate: u64) -> bool { d.next() % 1_000 < rate }
+fn Dice.permille(mut d: Dice, rate: u64) -> bool { d.next() % 1_000 < rate }
 
 /// How bad this run's faults are, in chances out of a thousand unless it says otherwise.
 @derive(Copy)
@@ -132,7 +134,7 @@ priv fn Weather.draw(seed: u64) -> Weather {
 
 // ---- What moves between machines ----
 
-priv enum Packet {
+enum Packet {
     ToBucket { from: Process, request: Request },
     /// An answer, for the run of the node that asked.
     Answer { to: Process, event: NodeEvent },
@@ -152,9 +154,25 @@ priv enum OpState {
 /// One request and how far the client has got with it.
 priv struct Wanted { op: Op, state: OpState }
 
+/// Who hears the answer to a message.
+@derive(Copy, Eq)
+priv enum Sender {
+    Client,
+    /// Another account, for a transfer. It keeps asking on a timer, so only a yes matters.
+    Account { from: u64 },
+    /// Nobody: the message is itself an answer.
+    Nobody,
+}
+
 /// One message id. A node must answer it at most once.
-@derive(Copy)
-priv struct Attempt { op: u64, answered: bool }
+priv struct Attempt {
+    op: Op,
+    sender: Sender,
+    /// The last transaction its handler could read, once one has begun. From then on no node may say
+    /// that it did not run.
+    saw: Option<u64>,
+    answered: bool,
+}
 
 // ---- Nodes ----
 
@@ -174,14 +192,10 @@ priv struct Desk {
     loading: Option<u64>,
     leaving: Leaving,
     run: Option<OpenRun>,
-    /// The transaction the restore ended at. It is durable once this epoch's own snapshot is.
-    base_txid: u64,
-    /// An ownership check that waits for the base to be durable.
-    check: Option<u64>,
 }
 
 priv fn Desk.new() -> Desk {
-    Desk { epoch: 0, loading: .None, leaving: .No, run: .None, base_txid: 0, check: .None }
+    Desk { epoch: 0, loading: .None, leaving: .No, run: .None }
 }
 
 priv struct Node {
@@ -203,7 +217,7 @@ priv struct Node {
 /// An actor's open database on one node.
 priv linear struct OpenDb { priv node: u64, priv actor: u64, priv db: storage.ActorDb }
 
-priv linear struct Cluster {
+linear struct Cluster {
     plan: Plan,
     weather: Weather,
     now: u64,
@@ -247,7 +261,7 @@ priv fn Node.cold(boot: u64, node: u64, actors: u64) -> Node fails { ownership.B
         ticked_at: 0,
         own: ownership.Ownership.new(ownership.NodeId { node, boot }, TIMING)?,
         store: storage.Storage.new(.{ request_ms: 300, retry_base_ms: 40, retry_max_ms: 400, largest_object_bytes: 65_536, snapshot_every: 5 }),
-        exec: execution.Execution.new(.{ mailbox_limit: 8, actor_limit: 16, idle_ms: 700, check_retry_ms: 40 }),
+        exec: execution.Execution.new(.{ mailbox_limit: 8, actor_limit: 16, idle_ms: 700, check_retry_ms: 40, held_limit: 4 }),
         timers: execution.Timers.new(
             .{
                 scan_ms: 1_500,
@@ -266,7 +280,7 @@ priv fn Node.cold(boot: u64, node: u64, actors: u64) -> Node fails { ownership.B
     }
 }
 
-priv fn Cluster.new(plan: Plan) -> Cluster needs { std.sys.Fs } fails { ownership.BadTiming, ownership.BadActorId, std.sys.IoError } {
+fn Cluster.new(plan: Plan) -> Cluster needs { std.sys.Fs } fails { ownership.BadTiming, ownership.BadActorId, std.sys.IoError } {
     let nodes: Vec<Node> = []
     for n in 0..plan.nodes {
         nodes.push(Node.cold(1, n, plan.actors)?)
@@ -308,7 +322,7 @@ priv fn Cluster.new(plan: Plan) -> Cluster needs { std.sys.Fs } fails { ownershi
     }
 }
 
-priv fn Cluster.close(move c: Cluster) -> Report needs { std.sys.Fs } {
+fn Cluster.close(move c: Cluster) -> Report needs { std.sys.Fs } {
     let Cluster { dbs, report, .. } = move c
     Vec.drain_with(move dbs) { move x => OpenDb.close(move x) }
     report
@@ -382,6 +396,7 @@ priv fn Cluster.ask_bucket(mut c: Cluster, n: u64, move request: Request) {
 /// A request reaches the object store. From here it has happened, whatever its sender hears.
 priv fn Cluster.at_bucket(mut c: Cluster, from: Process, move request: Request) {
     let answer = c.bucket.serve(request)
+    if request is .DeleteEntry { key } && execution.parse_wake_key(key) is .Some(name) { c.check_entry(c.actor(name.actor)) }
     if request is .File { id, op } && op is .PutAbsent { .. } && answer is .Some(.Store(.Completed { reply: .Stored, .. })) {
         let a = c.actor(id.actor)
         c.reread(a)
@@ -409,7 +424,7 @@ priv fn Cluster.owns(mut c: Cluster, n: u64, a: u64, epoch: u64, mut todo: std.V
 }
 
 /// Give a node one event, and do everything that follows from it on that node.
-priv fn Cluster.feed(mut c: Cluster, n: u64, move event: NodeEvent) needs { std.sys.Fs } {
+fn Cluster.feed(mut c: Cluster, n: u64, move event: NodeEvent) needs { std.sys.Fs } {
     let todo = std.VecDeque.new<NodeEvent>()
     todo.push_back(event)
     while todo.pop_front() is .Some(next) {
@@ -535,12 +550,8 @@ priv fn Cluster.store_step(mut c: Cluster, n: u64, move event: storage.Event, mu
                 todo.push_back(.Core(.Exec(.Loaded { actor, work, epoch, seq: txid, timers })))
             },
             .Durable { actor, epoch, txid } => {
-                let a = c.actor(actor)
                 c.note('d', epoch, txid)
                 todo.push_back(.Core(.Exec(.FrameDurable { actor, epoch, seq: txid })))
-                if c.base_is_durable(n, a) && c.nodes[n].desks[a].check.take() is .Some(check) {
-                    c.answer_check(n, a, epoch, check, mut todo)
-                }
             },
             .Refused { actor, epoch, reason } => {
                 // An answer that crossed with a fence may be refused. Anything else is misuse.
@@ -561,7 +572,6 @@ priv fn Cluster.install(mut c: Cluster, n: u64, a: u64, epoch: u64, frames: Vec<
     let db = storage.ActorDb.recover(db_path(n, a), c.names[a], epoch, frames)?
     errdefer storage.ActorDb.close(move db)
     let base = db.snapshot()?
-    c.nodes[n].desks[a].base_txid = db.txid()
     c.dbs.push_linear(OpenDb { node: n, actor: a, db })
     base
 }
@@ -571,13 +581,6 @@ priv fn db_path(n: u64, a: u64) -> str { "/n$n/a$a.db" }
 priv fn Cluster.saved_timers(mut c: Cluster, n: u64, a: u64) -> execution.TimerChange needs { std.sys.Fs } fails { storage.DbError, BadAccount } {
     let .Some(i) = c.db(n, a) else { fail BadAccount {} }
     load_table(mut c.dbs[i].db)?.change()
-}
-
-/// Whether this epoch's own folder holds what the restore found. Until it does, a late snapshot
-/// from an owner in between could still hide the newest of it from the next restore.
-priv fn Cluster.base_is_durable(c: Cluster, n: u64, a: u64) -> bool {
-    let desk = c.nodes[n].desks[a]
-    c.nodes[n].store.is_durable(c.names[a], desk.epoch, desk.base_txid)
 }
 
 // ---- Execution ----
@@ -595,7 +598,8 @@ priv fn Cluster.exec_effect(mut c: Cluster, n: u64, move effect: execution.ExecE
             let trip = c.stormy && c.faults.permille(c.weather.trip)
             let now = c.local(n)
             let .Some(i) = c.db(n, a) else { c.broken("a handler began with no database"); return }
-            let open = handle(mut c.dbs[i].db, now, work, run, trip) catch {
+            if run is .Message { message } { c.attempts[message.id].saw = .Some(c.dbs[i].db.txid()) }
+            let open = handle(mut c.dbs[i].db, a, now, work, run, trip) catch {
                 BadAccount { .. } => { c.broken("a handler could not read its account"); return },
                 e => { c.broken("a handler on node $n: $e"); return },
             }
@@ -617,23 +621,21 @@ priv fn Cluster.exec_effect(mut c: Cluster, n: u64, move effect: execution.ExecE
             todo.push_back(.Core(.Exec(.RolledBack { actor, work })))
         },
         .Persist { actor, epoch, seq } => {
-            // The frame is already on its way. `Durable` answers this, unless it came first.
+            // The frame, or after a load the snapshot, is already on its way. `Durable` answers this,
+            // unless it came first.
             if c.plan.plant == .AckBeforeStored || c.nodes[n].store.is_durable(actor, epoch, seq) {
                 todo.push_back(.Core(.Exec(.FrameDurable { actor, epoch, seq })))
             }
         },
         .CheckLease { actor, epoch, check } => {
             let a = c.actor(actor)
-            if c.nodes[n].desks[a].epoch != epoch { return }
-            if c.base_is_durable(n, a) || c.plan.plant == .AckBeforeStored {
-                c.answer_check(n, a, epoch, check, mut todo)
-            } else {
-                c.nodes[n].desks[a].check = .Some(check)
-            }
+            if c.nodes[n].desks[a].epoch == epoch { c.answer_check(n, a, epoch, check, mut todo) }
         },
         .Reply { message, outcome } => c.on_reply(n, message, outcome),
         .Refuse { message, reason } => c.on_refuse(message, reason),
-        .Send { from, message } => c.on_receipt(from, message.body),
+        .Send { from, message } => {
+            if message.to == "client" { c.on_receipt(from, message.body) } else { c.on_request(from, message) }
+        },
         .Unload { actor, work, .. } => {
             let a = c.actor(actor)
             c.nodes[n].desks[a].leaving = .Storing { work }
@@ -743,38 +745,51 @@ priv fn Cluster.timer_effect(mut c: Cluster, n: u64, move effect: execution.Time
 // ---- The client, and what it is told ----
 
 priv fn Cluster.new_op(mut c: Cluster) {
+    let actor = c.work.span(0, c.plan.actors - 1)
     let kind: OpKind = match c.work.span(0, 9) {
         0 | 1 | 2 | 3 => .Deposit,
-        4 | 5 | 6 => .Withdraw,
+        4 | 5 => .Withdraw,
+        6 if c.plan.actors > 1 => .Transfer { to: (actor + c.work.span(1, c.plan.actors - 1)) % c.plan.actors },
         7 | 8 => .Schedule { delay_ms: c.work.span(20, 6_000) },
         _ => .Balance,
     }
     let id = c.ops.len()
-    let op = Op { id, actor: c.work.span(0, c.plan.actors - 1), kind, amount: c.work.span(1, 100) }
+    let op = Op { id, actor, kind, amount: c.work.span(1, 100) }
     c.ops.push(Wanted { op, state: .Send { at_ms: c.now, node: .None } })
     c.waiting.push(id)
     c.next_op_at = c.now + c.work.span(10, 220)
 }
 
 /// Send a request, for the first time or again.
-priv fn Cluster.send_op(mut c: Cluster, id: u64) {
+fn Cluster.send_op(mut c: Cluster, id: u64) {
     let hint: Option<u64> = if c.ops[id].state is .Send { node, .. } { node } else { .None }
     let node = hint ?? c.work.span(0, c.plan.nodes - 1)
-    let op = c.ops[id].op
-    c.attempts.push(Attempt { op: id, answered: false })
-    let message = execution.Message { id: c.attempts.len() - 1, body: op.encode() }
     c.ops[id].state = .Send { at_ms: c.now + CLIENT_PATIENCE_MS, node: .None }
+    c.post(node, c.ops[id].op, .Client)
+}
+
+/// Put one message to an account on the network, under an id of its own.
+priv fn Cluster.post(mut c: Cluster, node: u64, op: Op, sender: Sender) {
+    c.attempts.push(Attempt { op, sender, saw: .None, answered: false })
+    let message = execution.Message { id: c.attempts.len() - 1, body: op.encode() }
     if c.stormy && c.net.permille(c.weather.loss) { return }
     let delay = c.latency()
     let event: NodeEvent = .Core(.Exec(.Deliver { actor: c.names[op.actor].clone(), message }))
     c.fly(delay, .Arrive { node, event })
 }
 
-/// The request this message carried. Every message is answered at most once.
-priv fn Cluster.answered(mut c: Cluster, message: u64) -> u64 {
+/// Send a message from one account to another: to the owner the lease record names, or to any node.
+priv fn Cluster.post_to_owner(mut c: Cluster, op: Op, sender: Sender) {
+    let id = c.ids[op.actor].clone()
+    let node = c.bucket.holder(id, c.now) ?? c.net.span(0, c.plan.nodes - 1)
+    c.post(node, op, sender)
+}
+
+/// What this message carried and who sent it. Every message is answered at most once.
+priv fn Cluster.answered(mut c: Cluster, message: u64) -> Attempt {
     if c.attempts[message].answered { c.broken("message $message was answered twice") }
     c.attempts[message].answered = true
-    c.attempts[message].op
+    c.attempts[message].clone()
 }
 
 priv fn Cluster.finish(mut c: Cluster, id: u64) {
@@ -788,34 +803,43 @@ priv fn Cluster.ask_again(mut c: Cluster, id: u64, node: Option<u64>) {
 }
 
 priv fn Cluster.on_reply(mut c: Cluster, n: u64, message: u64, outcome: execution.Outcome) {
-    let id = c.answered(message)
+    let Attempt { op, sender, saw, .. } = c.answered(message)
+    let id = op.id
+    // Even an error can say what the handler read, so a restore must already find that.
+    if outcome != .Unknown && (saw ?? 0) > c.books[op.actor].txid { c.broken("node $n answered too soon: from transaction ${saw ?? 0}, and the store ends at ${c.books[op.actor].txid}") }
     match outcome {
         .Ok { reply } => {
-            let op = c.ops[id].op
             let a = op.actor
             let .Some(answer) = Answer.decode(reply) else { c.broken("a reply does not read back"); return }
             if op.row() is .Some(row) { c.told[a].ops.insert(id, row) }
+            if op.kind is .Credit { .. } { let _ = c.told[a].taken.insert(id) }
             c.told[a].txid = std.num.max(c.told[a].txid, answer.txid)
             // The reply leaves now, so a restore must already find what it says.
             if c.told[a].lost(c.books[a]) is .Some(why) { c.broken("node $n answered too soon: $why") }
             if answer.txid == c.books[a].txid && answer.balance != (c.books[a].number("bal") ?? 0) {
                 c.broken("node $n answered a balance of ${answer.balance} that the store does not hold")
             }
+            if sender is .Account { from } { c.post_to_owner(Op { id, actor: from, kind: .Confirm, amount: op.amount }, .Nobody) }
+            if sender != .Client { return }
             // The answer may be lost on its way, and then the client asks again.
             if !(c.stormy && c.net.permille(c.weather.loss)) && !(c.ops[id].state is .Done) {
                 c.report.acked += 1
                 c.finish(id)
             }
         },
+        // An account asks again by its timer, not because of an answer.
+        .HandlerError { .. } | .Unknown if sender != .Client => {},
         .HandlerError { error } => if error == REFUSED { c.finish(id) } else { c.ask_again(id, .Some(n)) },
         .Unknown => c.ask_again(id, .None),
     }
 }
 
 priv fn Cluster.on_refuse(mut c: Cluster, message: u64, reason: execution.RefuseReason) {
-    let id = c.answered(message)
+    let Attempt { op, sender, saw, .. } = c.answered(message)
+    if saw.is_some() { c.broken("message $message was refused after its handler began") }
+    if sender != .Client { return }
     let node: Option<u64> = if reason is .Moved { node: at } { .Some(at) } else { .None }
-    c.ask_again(id, node)
+    c.ask_again(op.id, node)
 }
 
 /// A credit's receipt leaves its account.
@@ -826,6 +850,17 @@ priv fn Cluster.on_receipt(mut c: Cluster, from: str, body: Vec<u8>) {
     if c.told[a].lost(c.books[a]) is .Some(why) { c.broken("a receipt left too soon: $why") }
 }
 
+/// A transfer leaves its account for another one.
+priv fn Cluster.on_request(mut c: Cluster, from: str, message: execution.Outgoing) {
+    let a = c.actor(from)
+    let to = c.actor(message.to)
+    let .Some(op) = Op.decode(to, message.body) else { c.broken("a request does not read back"); return }
+    // The money may arrive from here on, so a restore must already find that it left.
+    c.told[a].ops.insert(op.id, "x ${op.amount}")
+    if c.told[a].lost(c.books[a]) is .Some(why) { c.broken("a transfer left too soon: $why") }
+    c.post_to_owner(op, .Account { from: a })
+}
+
 // ---- The audit ----
 
 /// The store holds a new change file for this account, so look at it again as the next owner would.
@@ -834,11 +869,34 @@ priv fn Cluster.reread(mut c: Cluster, a: u64) {
     c.books[a] = Books.from_frames(frames)
     if c.books[a].fault() is .Some(why) { c.broken("account $a: $why") }
     if c.told[a].lost(c.books[a]) is .Some(why) { c.broken("account $a: $why") }
+    for key in c.books[a].rows.keys_view().to_vec() { c.check_transfer(a, key) }
+    c.check_entry(a)
+}
+
+/// Money that arrived must have left the other account, and money confirmed must have arrived there.
+priv fn Cluster.check_transfer(mut c: Cluster, a: u64, key: str) {
+    if id_after(key, "in/") is .Some(id) && transfer_in(c.books[a].text(key)) is .Some((from, amount)) {
+        if c.books[from].text("op/$id") != "x $amount" { c.broken("account $a took transfer $id, which account $from does not hold") }
+    }
+    if id_after(key, "sent/") is .Some(id) && transfer_in(c.books[a].text(key)) is .Some((to, amount)) {
+        if c.books[to].text("in/$id") != "$a $amount" { c.broken("account $a counts transfer $id as arrived, and account $to does not") }
+    }
+}
+
+/// While a restore would find a timer, a wake entry must name the account in time for it. Otherwise a
+/// crash now would leave the timer to nobody.
+priv fn Cluster.check_entry(mut c: Cluster, a: u64) {
+    let .Some(table) = c.books[a].table() else { return }
+    let .Some(earliest) = table.change().earliest_ms else { return }
+    let found = c.bucket.entries.any { key =>
+        execution.parse_wake_key(key) is .Some(name) && name.actor == c.names[a] && execution.covers(name.minute_ms, earliest)
+    }
+    if !found { c.broken("account $a has a timer and no wake entry in time for it") }
 }
 
 /// No two processes may hold authority over one actor, each by its own clock. A paused process
 /// counts: it could wake at any moment and act.
-priv fn Cluster.check_owners(mut c: Cluster) {
+fn Cluster.check_owners(mut c: Cluster) {
     for a in 0..c.ids.len() {
         let owner: Option<u64> = .None
         for n in 0..c.nodes.len() {
@@ -851,7 +909,7 @@ priv fn Cluster.check_owners(mut c: Cluster) {
 
 // ---- Faults ----
 
-priv fn Cluster.crash(mut c: Cluster, n: u64) needs { std.sys.Fs } {
+fn Cluster.crash(mut c: Cluster, n: u64) needs { std.sys.Fs } {
     c.report.crashes += 1
     for a in 0..c.names.len() { c.close_db(n, a) }
     // Half the machines come back with an empty disk, and half with whatever they last held.
@@ -866,7 +924,7 @@ priv fn Cluster.crash(mut c: Cluster, n: u64) needs { std.sys.Fs } {
 }
 
 /// Start a node as a new process, which remembers nothing and says so with a higher boot number.
-priv fn Cluster.boot(mut c: Cluster, n: u64) needs { std.sys.Fs } {
+fn Cluster.boot(mut c: Cluster, n: u64) needs { std.sys.Fs } {
     let boot = c.nodes[n].boot + 1
     let skew_ms = c.nodes[n].skew_ms
     let fresh = Node.cold(boot, n, c.plan.actors) catch { e => { c.broken("booting node $n: $e"); return } }
@@ -875,7 +933,7 @@ priv fn Cluster.boot(mut c: Cluster, n: u64) needs { std.sys.Fs } {
     c.begin(n)
 }
 
-priv fn Cluster.begin(mut c: Cluster, n: u64) needs { std.sys.Fs } {
+fn Cluster.begin(mut c: Cluster, n: u64) needs { std.sys.Fs } {
     c.feed(n, .Core(.Exec(.LeaseReady)))
     c.feed(n, .Core(.Timer(.LeaseReady)))
 }
@@ -986,7 +1044,7 @@ priv fn Cluster.advance(mut c: Cluster) needs { std.sys.Fs } {
     c.end_line()
 }
 
-priv fn Cluster.deliver(mut c: Cluster, move f: InFlight) needs { std.sys.Fs } {
+fn Cluster.deliver(mut c: Cluster, move f: InFlight) needs { std.sys.Fs } {
     let InFlight { seq, packet, .. } = move f
     match move packet {
         .ToBucket { from, request } => {
@@ -1021,7 +1079,7 @@ priv fn Cluster.reach(mut c: Cluster, n: u64, seq: u64, move packet: Packet) nee
 
 // ---- A run ----
 
-/// Everyone has an answer, every scheduled credit is paid, no wake entry is left over, and every
+/// Everyone has an answer, every scheduled credit is paid, every transfer is confirmed, no wake entry is left over, and every
 /// account is unloaded.
 priv fn Cluster.settled(c: Cluster) -> bool {
     c.waiting.is_empty() && c.bucket.entries.is_empty()
@@ -1042,12 +1100,28 @@ priv fn Cluster.final_audit(mut c: Cluster) needs { std.sys.Fs } fails { storage
         for row in rows {
             if books.rows.get_cloned(row.key) != .Some(row.val.clone()) { c.broken("account $a: SQLite and the change files disagree on ${row.key}") }
             if row.key.starts_with("credit/") { c.report.timers_fired += 1 }
+            if row.key.starts_with("in/") { c.report.transfers += 1 }
             c.note('q', a, row.hash())
         }
         if books.fault() is .Some(why) { c.broken("account $a: $why") }
         if c.told[a].lost(books) is .Some(why) { c.broken("account $a: $why") }
     }
     c.end_line()
+}
+
+/// Stop the faults, let everything finish, and look at what is left.
+fn Cluster.settle(mut c: Cluster) needs { std.sys.Fs } {
+    c.calm()
+    while !c.settled() && c.report.violation.is_none() {
+        if c.step > c.plan.steps + SETTLE_STEPS { c.broken("the cluster did not settle") }
+        c.advance()
+    }
+    if c.report.violation.is_none() {
+        c.final_audit() catch {
+            BadAccount { .. } => c.broken("an account cannot be restored at the end"),
+            e => c.broken("the final restore: $e"),
+        }
+    }
 }
 
 /// Run one cluster in the file system the caller provides.
@@ -1064,17 +1138,7 @@ pub fn run(plan: Plan) -> Report needs { std.sys.Fs } {
     }
     if plan.plant == .ClockBeyondSkew { c.nodes[0].skew_ms = TIMING.lease_ms * 2 }
     while c.step < plan.steps && c.report.violation.is_none() { c.advance() }
-    c.calm()
-    while !c.settled() && c.report.violation.is_none() {
-        if c.step > plan.steps + SETTLE_STEPS { c.broken("the cluster did not settle") }
-        c.advance()
-    }
-    if c.report.violation.is_none() {
-        c.final_audit() catch {
-            BadAccount { .. } => c.broken("an account cannot be restored at the end"),
-            e => c.broken("the final restore: $e"),
-        }
-    }
+    c.settle()
     c.report.steps = c.step
     c.report.sim_ms = c.now - start
     c.report.trace = c.trace.finish()

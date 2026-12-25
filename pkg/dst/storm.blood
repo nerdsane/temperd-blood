@@ -39,6 +39,7 @@ pub struct Totals {
     pub restores: u64 = 0,
     pub unknowns: u64 = 0,
     pub timers_fired: u64 = 0,
+    pub transfers: u64 = 0,
     pub violations: u64 = 0,
     /// FNV-1a over every run's trace, in order.
     pub trace: u64 = std.hash.FNV_BASIS,
@@ -59,6 +60,7 @@ pub fn Totals.of(reports: Vec<Report>) -> Totals {
         t.restores += r.restores
         t.unknowns += r.unknowns
         t.timers_fired += r.timers_fired
+        t.transfers += r.transfers
         if r.violation.is_some() { t.violations += 1 }
         line.push_u64_le(r.trace)
     }

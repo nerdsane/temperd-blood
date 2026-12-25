@@ -1,0 +1,770 @@
+/// The named races of `temperd`'s Quint models, replayed against the real cores.
+///
+/// Each race has a fixed opening and a few steps that then happen in every order, as the race scripts
+/// in `models/*_races.qnt` and `models/storage_handover.qnt` do. Most run on the simulated cluster:
+/// after the last step the faults stop, every request must be answered, and the audit in
+/// `cluster.blood` reads the store as the next owner would. Races inside one core drive that core.
+namespace dst
+
+// ---- Scripts ----
+
+/// Something in flight, for a script to hold back and let go.
+@derive(Copy, Eq, Show)
+priv enum What {
+    /// A change file of this account that ends at this transaction, stored under this epoch.
+    File { actor: u64, epoch: u64, txid: u64 },
+    /// A lease write from this node, and the answer to one of its lease requests.
+    LeaseWrite { node: u64 },
+    LeaseAnswer { node: u64 },
+    /// A wake entry on its way to the store, the answer to that, and an entry's removal.
+    PutEntry,
+    PutAnswer,
+    DeleteEntry,
+    /// A handler's return.
+    Handler { node: u64 },
+    /// One account's request to take this transfer, and the other's confirmation.
+    Credit { id: u64 },
+    Confirm { id: u64 },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Do {
+    /// The client asks this node, and the request arrives. Requests are numbered from 0.
+    Ask { node: u64, actor: u64, kind: OpKind, amount: u64 },
+    /// The next handler takes a while, so its return is a step of its own.
+    Slow,
+    /// The first of these in flight arrives, if there is one.
+    Land { what: What },
+    /// It is lost instead.
+    Drop { what: What },
+    Wait { ms: u64 },
+    Tick { node: u64 },
+    /// Time runs past every lease, and this node is asked for account 0's balance. The old owner is
+    /// not told: it learns of this by its own clock.
+    TakeOver { node: u64 },
+    Crash { node: u64 },
+    Boot { node: u64 },
+    /// Whether commits fail.
+    Disk { broken: bool },
+    /// A scan's wake for the first wake entry reaches this node.
+    Wake { node: u64 },
+}
+
+priv fn Packet.is(p: Packet, what: What) -> bool {
+    match what {
+        .File { actor, epoch, txid } => {
+            let .ToBucket { request, .. } = p else { return false }
+            let .File { op, .. } = request else { return false }
+            let .PutAbsent { key, .. } = op else { return false }
+            storage.parse_key("acct-$actor", key) is .Some(name) && name.epoch == epoch && name.max_txid == txid
+        },
+        .LeaseWrite { node } => {
+            let .ToBucket { from, request } = p else { return false }
+            from.node == node && request is .Lease { op, .. } && op.is_write()
+        },
+        .LeaseAnswer { node } => {
+            let .Answer { to, event } = p else { return false }
+            to.node == node && event is .Own { .. }
+        },
+        .PutEntry => p is .ToBucket { request, .. } && request is .PutEntry { .. },
+        .PutAnswer => {
+            let .Answer { event, .. } = p else { return false }
+            let .Core { input } = event else { return false }
+            input is .Timer { event: e } && e is .EntryPut { .. }
+        },
+        .DeleteEntry => p is .ToBucket { request, .. } && request is .DeleteEntry { .. },
+        .Handler { node } => p is .Answer { to, event } && to.node == node && event is .HandlerDone { .. },
+        .Credit { id } => p.op() is .Some(op) && op.id == id && op.kind is .Credit { .. },
+        .Confirm { id } => p.op() is .Some(op) && op.id == id && op.kind is .Confirm,
+    }
+}
+
+/// The request a message carries.
+priv fn Packet.op(p: Packet) -> Option<Op> {
+    let .Arrive { event, .. } = p else { return .None }
+    let .Core { input } = event else { return .None }
+    let .Exec { event: e } = input else { return .None }
+    let .Deliver { message, .. } = e else { return .None }
+    Op.decode(0, message.body)
+}
+
+/// The packet that would arrive next among those a script holds back, or among all the others.
+priv fn Cluster.first(c: Cluster, whats: [What], held: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..c.flying.len() {
+        let matches = false
+        for w in whats { if c.flying[i].packet.is(w) { matches = true } }
+        if matches != held { continue }
+        if found is .Some(j) && (c.flying[j].due_ms, c.flying[j].seq) < (c.flying[i].due_ms, c.flying[i].seq) { continue }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn Cluster.arrive(mut c: Cluster, i: u64) needs { std.sys.Fs } {
+    if (try c.flying.swap_remove(i)) is .Ok(f) { c.deliver(move f) }
+    c.check_owners()
+}
+
+/// Let everything arrive but these.
+priv fn Cluster.rest(mut c: Cluster, held: [What]) needs { std.sys.Fs } {
+    while c.first(held, false) is .Some(i) { c.arrive(i) }
+}
+
+priv fn Cluster.tick(mut c: Cluster, n: u64) needs { std.sys.Fs } {
+    if !c.nodes[n].up { return }
+    c.feed(n, .Own(.Timer))
+    c.feed(n, .Store(.Tick))
+    c.feed(n, .Core(.Exec(.Tick)))
+    c.feed(n, .Core(.Timer(.Tick)))
+    c.check_owners()
+}
+
+priv fn Cluster.ask(mut c: Cluster, node: u64, actor: u64, kind: OpKind, amount: u64) needs { std.sys.Fs } {
+    let id = c.ops.len()
+    c.ops.push(Wanted { op: Op { id, actor, kind, amount }, state: .Send { at_ms: c.now, node: .Some(node) } })
+    c.waiting.push(id)
+    c.send_op(id)
+    c.arrive(c.flying.len() - 1)
+}
+
+/// Take one step. The answer is whether there was anything to do.
+priv fn Cluster.play(mut c: Cluster, act: Do) -> bool needs { std.sys.Fs } {
+    match act {
+        .Ask { node, actor, kind, amount } => c.ask(node, actor, kind, amount),
+        .Slow => {
+            // Roll the dice until the next handler comes out slow.
+            let slow = false
+            while !slow {
+                let peek = c.work
+                slow = peek.permille(300)
+                if !slow { let _ = c.work.next() }
+            }
+        },
+        .Land { what } => {
+            let .Some(i) = c.first([what], true) else { return false }
+            c.arrive(i)
+        },
+        .Drop { what } => {
+            let .Some(i) = c.first([what], true) else { return false }
+            return (try c.flying.swap_remove(i)).is_ok()
+        },
+        .Wait { ms } => { c.now += ms },
+        .Tick { node } => c.tick(node),
+        .TakeOver { node } => {
+            c.now += TIMING.lease_ms + TIMING.skew_ms + 1
+            c.ask(node, 0, .Balance, 0)
+        },
+        .Crash { node } => {
+            if !c.nodes[node].up { return false }
+            c.crash(node)
+        },
+        .Boot { node } => {
+            if c.nodes[node].up { return false }
+            c.boot(node)
+        },
+        .Disk { broken } => {
+            c.stormy = broken
+            c.weather.disk = 1_000
+        },
+        .Wake { node } => {
+            if c.bucket.entries.is_empty() || !c.nodes[node].up { return false }
+            let event: execution.TimerEvent = .WakeArrived { actor: c.names[0].clone(), entry: c.bucket.entries[0].clone() }
+            c.feed(node, .Core(.Timer(event)))
+        },
+    }
+    true
+}
+
+/// Every order of the numbers below `n`.
+priv fn orders(n: u64) -> Vec<Vec<u64>> {
+    let all: Vec<Vec<u64>> = [[]]
+    for x in 0..n {
+        let longer: Vec<Vec<u64>> = []
+        for order in all {
+            for at in 0..order.len() + 1 {
+                let next: Vec<u64> = order.slice(0, at)
+                next.push(x)
+                for y in order.slice(at, order.len()) { next.push(y) }
+                longer.push(next)
+            }
+        }
+        all = longer
+    }
+    all
+}
+
+/// Play the opening and then the race in this order. Whatever is not held arrives between steps. Each
+/// racing step that had something to do is marked in `done`.
+priv fn replay(seed: u64, held: [What], opening: [Do], race: [Do], order: Vec<u64>, mut done: Vec<bool>) -> Report fails { ownership.BadTiming, ownership.BadActorId, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let c = Cluster.new(Plan { seed, steps: 0, nodes: 3, actors: 2 })?
+        c.stormy = false
+        c.weather = Weather { loss: 0, slow: 0, disk: 0, trip: 0, fault_every_ms: 1 }
+        for n in 0..3 { c.begin(n) }
+        c.rest(held)
+        for i in 0..opening.len() {
+            if !c.play(opening[i]) { c.report.violation = .Some("opening step $i had nothing to do") }
+            c.rest(held)
+        }
+        for k in order {
+            if c.play(race[k]) { done[k] = true }
+            c.rest(held)
+        }
+        c.settle()
+        Cluster.close(move c)
+    }
+}
+
+/// Every order of the race, each on a cluster whose network and disks differ with the seed.
+priv fn in_every_order(held: [What], opening: [Do], race: [Do]) needs { std.test.Asserts } fails { ownership.BadTiming, ownership.BadActorId, std.sys.IoError } {
+    let done: Vec<bool> = [false for _ in race]
+    let seed: u64 = 0
+    for order in orders(race.len()) {
+        seed += 1
+        let r = replay(seed, held, opening, race, order, mut done)?
+        if r.violation is .Some(why) { std.test.fail_msg("seed $seed, order ${order}: $why") }
+        // A race in which nothing happened would prove nothing.
+        assert r.commits > 0 && r.acked > 0
+    }
+    for i in 0..done.len() { if !done[i] { std.test.fail_msg("racing step $i never had anything to do") } }
+}
+
+priv fn deposit(node: u64, amount: u64) -> Do { .Ask { node, actor: 0, kind: .Deposit, amount } }
+
+priv fn schedule(node: u64, delay_ms: u64) -> Do { .Ask { node, actor: 0, kind: .Schedule { delay_ms }, amount: 7 } }
+
+priv fn transfer(amount: u64) -> Do { .Ask { node: 0, actor: 0, kind: .Transfer { to: 1 }, amount } }
+
+/// A change file of account 0 under its first owner, node 0.
+priv fn file(txid: u64) -> What { .File { actor: 0, epoch: 1, txid } }
+
+// ---- execution_races.qnt: races between a node's handlers, its uploads and its lease ----
+
+test "race: a fence during an await" {
+    // One reply is held and a second handler is running when the actor is lost. Both may have taken
+    // effect, so neither may be called refused.
+    in_every_order(
+        [file(1), .Handler { node: 0 }],
+        [deposit(0, 10), .Slow, deposit(0, 20)],
+        [.TakeOver { node: 1 }, .Tick { node: 0 }, .Land { what: .Handler { node: 0 } }, .Land { what: file(1) }],
+    )?
+}
+
+test "race: an error behind an upload" {
+    // The refused withdrawal says what the balance is, and the deposit it saw is not stored.
+    in_every_order(
+        [file(1)],
+        [deposit(0, 10), .Ask { node: 0, actor: 0, kind: .Withdraw, amount: 1_000 }],
+        [.Land { what: file(1) }, .TakeOver { node: 1 }, .Tick { node: 0 }, .Crash { node: 0 }],
+    )?
+}
+
+test "race: a failed handler beside an upload" {
+    in_every_order(
+        [file(1), .Handler { node: 0 }],
+        [deposit(0, 10), .Slow, deposit(0, 20), .Disk { broken: true }],
+        [.Land { what: .Handler { node: 0 } }, .Land { what: file(1) }, .Disk { broken: false }, deposit(0, 30)],
+    )?
+}
+
+test "race: commits against a store that takes no files" {
+    provide { std.sys.MemFs } {
+        let c = Cluster.new(Plan { seed: 1, steps: 0, nodes: 1, actors: 1 })?
+        c.stormy = false
+        c.begin(0)
+        for i in 0..12 {
+            assert c.play(deposit(0, 1))
+            c.rest([file(1)])
+            // The lease goes on, so nothing else stops the actor.
+            assert c.play(.Wait { ms: 100 }) && c.play(.Tick { node: 0 })
+            c.rest([file(1)])
+            assert c.nodes[0].exec.held("acct-0") == std.num.min(i + 1, 4)
+        }
+        assert c.report.commits == 4
+        c.settle()
+        let r = Cluster.close(move c)
+        assert r.violation == .None && r.acked == 12
+    }
+}
+
+// Four races lie inside the actor core, where the cluster's instant answers would hide them.
+
+/// One actor core, everything it asked for, and names for its next answers.
+priv struct Solo { exec: execution.Execution, seen: Vec<execution.ExecEffect> }
+
+priv fn Solo.new() -> Solo {
+    let s = Solo { exec: execution.Execution.new(.{ actor_limit: 1, idle_ms: 100 }), seen: [] }
+    s.tell(0, .LeaseReady)
+    s
+}
+
+priv fn Solo.tell(mut s: Solo, now_ms: u64, move event: execution.ExecEvent) { s.seen.append_move(s.exec.step(now_ms, move event)) }
+
+priv fn Solo.say(mut s: Solo, id: u64) { s.tell(0, .Deliver { actor: "a", message: execution.Message { id, body: [] } }) }
+
+priv fn Solo.load(mut s: Solo, work: u64, epoch: u64) {
+    s.tell(0, .Loaded { actor: "a", work, epoch, seq: 0, timers: execution.TimerChange {} })
+}
+
+priv fn Solo.end(mut s: Solo, work: u64) {
+    s.tell(0, .Returned { actor: "a", work, result: .Ok { reply: [], sends: [], timers: .None, timer: .None } })
+}
+
+/// The work of the last `Load`, if there is one after place `from`.
+priv fn Solo.load_after(s: Solo, from: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in from..s.seen.len() { if s.seen[i] is .Load { work, .. } { found = .Some(work) } }
+    found
+}
+
+priv fn Solo.answers(s: Solo, id: u64) -> u64 {
+    s.seen.count { x => (x is .Reply { message, .. } && message == id) || (x is .Refuse { message, .. } && message == id) }
+}
+
+test "race: a ticket added during a check" {
+    for order in orders(3) {
+        let s = Solo.new()
+        s.say(1)
+        s.load(1, 1)
+        s.end(2)
+        s.tell(0, .Committed { actor: "a", work: 2, seq: 1 })
+        s.tell(0, .FrameDurable { actor: "a", epoch: 1, seq: 1 })
+        // Check 3 has read the owner record, and its answer is on the way back.
+        assert s.seen.contains(.CheckLease { actor: "a", epoch: 1, check: 3 })
+        s.say(2)
+        s.end(4)
+        let committed = false
+        for k in order {
+            match k {
+                0 => { s.tell(0, .Committed { actor: "a", work: 4, seq: 2 }); committed = true },
+                1 => s.tell(0, .LeaseChecked { actor: "a", epoch: 1, check: 3, verdict: .Current }),
+                _ => if committed { s.tell(0, .FrameDurable { actor: "a", epoch: 1, seq: 2 }) },
+            }
+        }
+        // The node may have lost the actor after check 3 read the record. Only the first may go by it.
+        assert s.answers(1) == 1 && s.answers(2) == 0
+    }
+}
+
+test "race: a message during closing" {
+    for order in orders(3) {
+        let s = Solo.new()
+        s.say(1)
+        s.load(1, 1)
+        s.end(2)
+        s.tell(0, .Committed { actor: "a", work: 2, seq: 0 })
+        s.tell(0, .LeaseChecked { actor: "a", epoch: 1, check: 3, verdict: .Current })
+        let closing = s.seen.len()
+        for k in order {
+            match k {
+                0 => s.tell(100, .Tick),
+                1 => s.say(2),
+                _ => if s.seen.any({ x => x is .Unload { .. } }) { s.tell(100, .Unloaded { actor: "a", work: 4 }) },
+            }
+        }
+        let unload = s.seen.find_index { x => x is .Unload { .. } }
+        let unloaded = s.seen.find_index { x => x is .TimersUnloaded { .. } }
+        if s.load_after(closing) is .Some(work) { s.load(work, 2) }
+        let starts = [i for i in closing..s.seen.len() if s.seen[i] is .Start { .. }]
+        if unload is .Some(u) && unloaded.is_none() {
+            // Closing goes on. The message waits for it, and runs on nothing until it is done.
+            assert !starts.any({ i => i > u }) && s.exec.waiting("a") + starts.len() == 1
+        } else {
+            assert starts.len() == 1
+            if unloaded is .Some(u) && starts[0] > u { assert s.seen[starts[0]] is .Start { epoch: 2, .. } }
+        }
+        assert s.answers(2) == 0
+    }
+}
+
+test "race: a reload beside leftover work" {
+    for order in orders(4) {
+        let s = Solo.new()
+        s.say(1)
+        s.load(1, 1)
+        s.end(2)
+        s.tell(0, .Committed { actor: "a", work: 2, seq: 1 })
+        s.say(2)
+        let from = s.seen.len()
+        let stopped = false
+        for k in order {
+            match k {
+                0 => s.tell(0, .LeaseLost { actor: "a", epoch: 1 }),
+                1 => s.say(3),
+                // The handler this node lost goes on, and returns as if nothing had happened.
+                2 => s.end(3),
+                _ => if s.seen.any({ x => x is .Abort { .. } }) {
+                    s.tell(0, .Aborted { actor: "a", work: 3 })
+                    stopped = true
+                },
+            }
+            if !stopped { assert s.load_after(from).is_none() }
+        }
+        assert s.answers(1) == 1 && s.answers(2) == 1
+        // The third message is refused, or it has the actor loaded once the old handler is gone.
+        if stopped { assert s.answers(3) == 1 || s.load_after(from).is_some() }
+    }
+}
+
+test "race: a claim lost during a load" {
+    for order in orders(4) {
+        let s = Solo.new()
+        s.say(1)
+        s.say(2)
+        for k in order {
+            match k {
+                0 => s.tell(0, .LoadFailed { actor: "a", work: 1, reason: .Moved { node: 9 } }),
+                1 => s.say(3),
+                // There is room for one actor.
+                2 => s.tell(0, .Deliver { actor: "b", message: execution.Message { id: 4, body: [] } }),
+                _ => s.tell(0, .Stopped),
+            }
+        }
+        // Whoever is still on the way in hears that the node has stopped, and nobody is left behind.
+        s.tell(0, .Stopped)
+        for id in 1..5 { assert s.answers(id) == 1 }
+        assert !s.seen.any({ x => x is .Start { .. } | .Reply { .. } })
+    }
+}
+
+// ---- actor_requests_races.qnt: a request between two accounts and its answer ----
+
+// Account 0 lives on node 0 and account 1 on node 1. Requests 0 and 1 give each a balance to start.
+priv const FUNDED: Vec<Do> = [
+    .Ask { node: 0, actor: 0, kind: .Deposit, amount: 100 },
+    .Ask { node: 1, actor: 1, kind: .Deposit, amount: 100 },
+]
+
+priv fn funded(more: [Do]) -> Vec<Do> {
+    let all: Vec<Do> = FUNDED.clone()
+    for act in more { all.push(act) }
+    all
+}
+
+/// A change file of account 1 under its first owner, node 1.
+priv fn file1(txid: u64) -> What { .File { actor: 1, epoch: 1, txid } }
+
+test "race: a request and a crash" {
+    in_every_order(
+        [file(2), .Credit { id: 2 }, file1(2)],
+        funded([transfer(30)]),
+        [.Land { what: file(2) }, .Land { what: .Credit { id: 2 } }, .Land { what: file1(2) }, .Crash { node: 0 }],
+    )?
+}
+
+test "race: a reply and a crash" {
+    in_every_order(
+        [file1(2), .Confirm { id: 2 }, file(3)],
+        funded([transfer(30)]),
+        [.Land { what: file1(2) }, .Land { what: .Confirm { id: 2 } }, .Land { what: file(3) }, .Crash { node: 1 }],
+    )?
+}
+
+test "race: a cancelled timer and a crash" {
+    // The confirmation cancels the timer that asks again. The two must be saved or lost together.
+    in_every_order(
+        [.Confirm { id: 2 }, file(3), .DeleteEntry],
+        funded([transfer(30)]),
+        [.Land { what: .Confirm { id: 2 } }, .Land { what: file(3) }, .Land { what: .DeleteEntry }, .Crash { node: 0 }],
+    )?
+}
+
+test "race: two handlers whose changes are not saved" {
+    // The second transfer stands on the first. The first's request goes out only with its file.
+    in_every_order(
+        [file(2), file(3), .Credit { id: 2 }, .Credit { id: 3 }],
+        funded([transfer(30), transfer(60)]),
+        [
+            .Land { what: file(2) }, .Land { what: file(3) }, .Land { what: .Credit { id: 2 } },
+            .Land { what: .Credit { id: 3 } }, .Crash { node: 0 },
+        ],
+    )?
+}
+
+test "race: a repeat behind a credit that is not saved" {
+    // The timer asks again while the first credit is committed on node 1 and stored nowhere.
+    in_every_order(
+        [file1(2), .Credit { id: 2 }],
+        funded([
+            transfer(30), .Land { what: .Credit { id: 2 } }, .Wait { ms: RESEND_MS / 2 },
+            // Something to do, so that node 0 keeps the account.
+            .Ask { node: 0, actor: 0, kind: .Balance, amount: 0 }, .Wait { ms: RESEND_MS / 2 }, .Tick { node: 1 },
+            .Tick { node: 0 },
+        ]),
+        [.Land { what: .Credit { id: 2 } }, .Land { what: file1(2) }, .Crash { node: 1 }, .Tick { node: 0 }],
+    )?
+}
+
+test "race: two answers in either order" {
+    in_every_order(
+        [.Confirm { id: 2 }, .Confirm { id: 3 }, file(4), file(5)],
+        funded([transfer(30), transfer(60)]),
+        [
+            .Land { what: .Confirm { id: 2 } }, .Land { what: .Confirm { id: 3 } }, .Land { what: file(4) },
+            .Land { what: file(5) }, .Crash { node: 0 },
+        ],
+    )?
+}
+
+// ---- timer_entries_races.qnt: a saved timer must have a wake entry in time ----
+
+test "race: a wake entry and the change that needs it" {
+    in_every_order(
+        [.PutEntry, .PutAnswer, file(1)],
+        [schedule(0, 5_000)],
+        [.Land { what: .PutEntry }, .Land { what: .PutAnswer }, .Land { what: file(1) }, .Crash { node: 0 }],
+    )?
+}
+
+test "race: a replaced owner's late file and its delete" {
+    // Node 0 fires the timer, and node 1 takes over from a store that still has it.
+    in_every_order(
+        [file(2), .File { actor: 0, epoch: 2, txid: 1 }, .DeleteEntry],
+        [schedule(0, 500), .Wait { ms: 600 }, .Tick { node: 0 }],
+        [
+            .TakeOver { node: 1 }, .Land { what: file(2) }, .Tick { node: 0 },
+            .Land { what: .File { actor: 0, epoch: 2, txid: 1 } }, .Land { what: .DeleteEntry },
+        ],
+    )?
+}
+
+test "race: a rollback, its delete and the next entry" {
+    // The first commit fails, and its entry's delete is slow. The next entry is for the same minute.
+    in_every_order(
+        [.PutEntry, .DeleteEntry, file(1)],
+        [
+            schedule(0, 5_000), .Disk { broken: true }, .Land { what: .PutEntry }, .Disk { broken: false },
+            schedule(0, 5_000),
+        ],
+        [.Land { what: .DeleteEntry }, .Land { what: .PutEntry }, .Land { what: file(1) }, .Crash { node: 0 }],
+    )?
+}
+
+test "race: a wake from an old entry and a new change" {
+    // The timer has fired and its entry is on the way out, but the store still has the timer.
+    in_every_order(
+        [file(2), file(3), .DeleteEntry],
+        [schedule(0, 500), .Wait { ms: 600 }, .Tick { node: 0 }],
+        [.Wake { node: 0 }, schedule(0, 5_000), .Land { what: file(2) }, .Land { what: .DeleteEntry }, .Crash { node: 0 }],
+    )?
+}
+
+test "race: a wake from the entry an open change has stored" {
+    // A delete would arrive at once, and nothing should send one.
+    in_every_order(
+        [.PutAnswer, file(1)],
+        [schedule(0, 5_000)],
+        [.Wake { node: 0 }, .Land { what: .PutAnswer }, .Land { what: file(1) }, .Crash { node: 0 }],
+    )?
+}
+
+// ---- timer_firing_races.qnt ----
+
+test "race: a failed firing and the next one" {
+    // Whichever way the firing fails, and however its first retry run ends, the timer must not start
+    // again before a retry run has been committed.
+    for order in orders(3) {
+        for way in 0..3 {
+            let s = Solo.new()
+            s.say(1)
+            s.load(1, 1)
+            s.tell(0, .TimerDue { actor: "a", epoch: 1 })
+            s.end(2)
+            s.tell(0, .Committed { actor: "a", work: 2, seq: 1 })
+            assert s.seen[s.seen.len() - 1] is .Start { work: 3, run: .Timer, .. }
+            let timer: Option<str> = .Some("t")
+            if way == 0 {
+                s.tell(0, .Returned { actor: "a", work: 3, result: .Failed { error: "no", timer } })
+            } else {
+                let timers: Option<execution.TimerChange> = .Some(.{})
+                s.tell(0, .Returned { actor: "a", work: 3, result: .Ok { reply: [], sends: [], timers, timer } })
+                if way == 1 {
+                    s.tell(0, .EntryFailed { actor: "a", work: 3 })
+                } else {
+                    s.tell(0, .Planned { actor: "a", work: 3, edit: .Clear, retire: [], wait: false })
+                    s.tell(0, .CommitFailed { actor: "a", work: 3, error: "no" })
+                }
+            }
+            let from = s.seen.len()
+            for k in order {
+                match k {
+                    0 => s.tell(0, .RolledBack { actor: "a", work: 3 }),
+                    1 => s.tell(0, .TimerDue { actor: "a", epoch: 1 }),
+                    _ => s.say(2),
+                }
+            }
+            // The disk fails the first retry run too, and every other run after that succeeds.
+            let failed = false
+            let retried = false
+            let i = from
+            while i < s.seen.len() && !retried {
+                if s.seen[i] is .Start { work, run, .. } {
+                    assert !(run is .Timer)
+                    let again = run is .Retry { timer: name } && name == "t"
+                    s.end(work)
+                    if again && !failed {
+                        failed = true
+                        s.tell(0, .CommitFailed { actor: "a", work, error: "no" })
+                        s.tell(0, .RolledBack { actor: "a", work })
+                        s.tell(0, .TimerDue { actor: "a", epoch: 1 })
+                    } else {
+                        retried = again
+                        s.tell(0, .Committed { actor: "a", work, seq: 1 })
+                    }
+                }
+                i += 1
+            }
+            assert failed && retried
+        }
+    }
+}
+
+// ---- storage_handover.qnt: what a new owner restores ----
+
+test "race: a replaced owner that keeps writing" {
+    in_every_order(
+        [file(2), .File { actor: 0, epoch: 2, txid: 1 }],
+        [deposit(0, 10), deposit(0, 20)],
+        [
+            .TakeOver { node: 1 }, .Land { what: file(2) }, .Tick { node: 0 },
+            .Land { what: .File { actor: 0, epoch: 2, txid: 1 } }, deposit(0, 30),
+        ],
+    )?
+}
+
+test "race: a claimant that dies before its first snapshot is stored" {
+    // Node 2 may restore file 2 and only then see the claimant's snapshot land, which does not hold
+    // it. Node 2's own snapshot is held too, so whatever it says before that is stored can be lost.
+    in_every_order(
+        [
+            file(2), .File { actor: 0, epoch: 2, txid: 1 }, .File { actor: 0, epoch: 2, txid: 2 },
+            .File { actor: 0, epoch: 3, txid: 2 },
+        ],
+        [deposit(0, 10), deposit(0, 20), .TakeOver { node: 1 }, deposit(1, 30)],
+        [
+            .Crash { node: 1 }, .Land { what: file(2) }, .TakeOver { node: 2 },
+            .Land { what: .File { actor: 0, epoch: 2, txid: 1 } }, .Land { what: .File { actor: 0, epoch: 2, txid: 2 } },
+        ],
+    )?
+}
+
+test "race: a claim that lands after its sender died" {
+    in_every_order(
+        [file(2), .LeaseWrite { node: 1 }],
+        [deposit(0, 10), deposit(0, 20), .TakeOver { node: 1 }],
+        [.Crash { node: 1 }, .Land { what: .LeaseWrite { node: 1 } }, .TakeOver { node: 2 }, .Land { what: file(2) }],
+    )?
+}
+
+test "race: a local database from before another owner" {
+    // Node 0's second deposit is on its own disk and nowhere else. Half the time it comes back with
+    // that disk, after node 1 has made a change of its own. Only what the store says may count.
+    in_every_order(
+        [file(2)],
+        [deposit(0, 10), deposit(0, 20), .Drop { what: file(2) }],
+        [.Crash { node: 0 }, .Boot { node: 0 }, .TakeOver { node: 1 }, deposit(1, 30), .TakeOver { node: 0 }],
+    )?
+}
+
+/// One change of account 0 under epoch 1.
+priv fn change(txid: u64) -> storage.Event {
+    .Committed { frame: storage.Frame { actor: "acct-0", epoch: 1, min_txid: txid, max_txid: txid, ops: [] } }
+}
+
+/// The one request these effects send.
+priv fn sent(effects: Vec<storage.Effect>) -> (storage.RequestId, storage.StoreOp) fails { std.NotFound } {
+    for e in effects { if e is .Send { id, op } { return (id.clone(), op.clone()) } }
+    fail std.NotFound {}
+}
+
+/// Send one request and its answer, and return what follows.
+priv fn round_trip(mut s: storage.Storage, mut files: storage.ObjectMap, effects: Vec<storage.Effect>) -> Vec<storage.Effect> fails { std.NotFound } {
+    let (id, op) = sent(effects)?
+    s.step(0, .Completed { id, reply: files.apply(op) })
+}
+
+test "race: files that land around a listing" {
+    // Files 1 to 4 land one after another while the next owner lists. The listing may show each one
+    // that landed meanwhile or miss it, and always shows those stored before it began.
+    let files = storage.ObjectMap.new()
+    let one = storage.Storage.new(.{})
+    let _ = round_trip(mut one, mut files, one.step(0, .Activate { actor: "acct-0", epoch: 1 }))?
+    let _ = one.step(0, .Installed { actor: "acct-0", epoch: 1, base: .None })
+    for txid in 1..5 { let _ = round_trip(mut one, mut files, one.step(0, change(txid)))? }
+    for before in 0..5 {
+        for shown in 0..1 << (4 - before) {
+            let keys: Vec<str> = []
+            let whole = before
+            for txid in 1..5 {
+                let listed = txid <= before || (shown >> (txid - before - 1)) & 1 == 1
+                if listed { keys.push(storage.object_key("acct-0", .{ epoch: 1, min_txid: txid, max_txid: txid })) }
+                if listed && whole + 1 == txid { whole = txid }
+            }
+            let two = storage.Storage.new(.{})
+            let (id, _) = sent(two.step(0, .Activate { actor: "acct-0", epoch: 2 }))?
+            let effects = two.step(0, .Completed { id, reply: .Listed { keys, next: .None } })
+            for _ in 0..whole { effects = round_trip(mut two, mut files, effects)? }
+            // The restore ends at the first gap, and never before a file somebody was told of.
+            assert effects[0] is .Install { frames, .. } && frames.len() == whole
+        }
+    }
+}
+
+// ---- ownership.qnt has no race scripts. These are the hazards its comments and its one planted bug name. ----
+
+test "hazard: two nodes claim from the same record" {
+    // Both read the record as free, and the winner may never hear that it won.
+    in_every_order(
+        [.LeaseWrite { node: 1 }, .LeaseWrite { node: 2 }, .LeaseAnswer { node: 1 }],
+        [
+            deposit(0, 10), .TakeOver { node: 1 }, .Land { what: .LeaseAnswer { node: 1 } },
+            .Ask { node: 2, actor: 0, kind: .Balance, amount: 0 },
+        ],
+        [
+            .Land { what: .LeaseWrite { node: 1 } }, .Land { what: .LeaseWrite { node: 2 } },
+            .Drop { what: .LeaseAnswer { node: 1 } }, .Tick { node: 1 },
+        ],
+    )?
+}
+
+test "hazard: a renewal between a claim's read and its write" {
+    in_every_order(
+        [.LeaseWrite { node: 0 }, .LeaseWrite { node: 1 }],
+        [
+            deposit(0, 10), .Land { what: .LeaseWrite { node: 0 } }, .Wait { ms: 800 }, .Tick { node: 0 }, .Wait { ms: 1_400 },
+            .Ask { node: 1, actor: 0, kind: .Balance, amount: 0 },
+        ],
+        [.Land { what: .LeaseWrite { node: 0 } }, .Land { what: .LeaseWrite { node: 1 } }, deposit(0, 20), .Tick { node: 0 }],
+    )?
+}
+
+test "hazard: news of a claim that has been superseded" {
+    in_every_order(
+        [.LeaseAnswer { node: 1 }],
+        [deposit(0, 10), .TakeOver { node: 1 }, .Land { what: .LeaseAnswer { node: 1 } }],
+        [.TakeOver { node: 2 }, .Land { what: .LeaseAnswer { node: 1 } }, deposit(2, 20), deposit(1, 30)],
+    )?
+}
+
+test "hazard: a paused owner that wakes and is asked before it hears that its lease ended" {
+    in_every_order(
+        [.Handler { node: 0 }],
+        [deposit(0, 10), .Slow, deposit(0, 20)],
+        [.TakeOver { node: 1 }, deposit(0, 30), .Land { what: .Handler { node: 0 } }, .Tick { node: 0 }, deposit(1, 40)],
+    )?
+}
+
+test "hazard: a handoff while the next owner asks" {
+    in_every_order(
+        [.LeaseWrite { node: 0 }, .LeaseAnswer { node: 0 }],
+        [
+            deposit(0, 10), .Land { what: .LeaseAnswer { node: 0 } }, .Land { what: .LeaseWrite { node: 0 } },
+            .Land { what: .LeaseAnswer { node: 0 } }, .Wait { ms: 750 }, .Tick { node: 0 },
+        ],
+        [
+            .Land { what: .LeaseWrite { node: 0 } }, .Land { what: .LeaseAnswer { node: 0 } }, deposit(1, 20),
+            deposit(0, 30), .TakeOver { node: 1 },
+        ],
+    )?
+}

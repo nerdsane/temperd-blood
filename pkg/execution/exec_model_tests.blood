@@ -22,6 +22,8 @@ priv enum GateBug {
     SecondHandler,
     /// An actor loads again beside a handler a fence has not stopped yet.
     ReloadBesideHandler,
+    /// A load counts what it restored as stored under the new epoch.
+    TrustRestored,
 }
 
 /// What a reader outside the node could notice going wrong.
@@ -34,6 +36,7 @@ priv enum Wrong {
     OutOfOrder,
     UnloadedWhileBusy,
     NeverAnswered,
+    Vanished,
 }
 
 priv fn Wrong.text(w: Wrong) -> str {
@@ -45,6 +48,7 @@ priv fn Wrong.text(w: Wrong) -> str {
         .OutOfOrder => "out of order",
         .UnloadedWhileBusy => "unloaded while busy",
         .NeverAnswered => "never answered",
+        .Vanished => "a restore no longer finds what an answer stood on",
     }
 }
 
@@ -58,6 +62,8 @@ priv enum Op {
     /// A frame on its way to the object store, and then the news that it is there.
     Upload { epoch: u64, seq: u64 },
     Uploaded { epoch: u64, seq: u64 },
+    /// The snapshot another owner took of what it restored. It may land long after that owner died.
+    RivalSnapshot { epoch: u64, seq: u64 },
     /// A check on its way to the owner record, and then its answer on its way back.
     Check { epoch: u64, check: u64 },
     Checked { epoch: u64, check: u64, current: bool },
@@ -75,7 +81,7 @@ priv fn Op.work(op: Op) -> Option<u64> {
         .Rollback { work, .. } => .Some(work),
         .Unload { work } => .Some(work),
         .Abort { work, .. } => .Some(work),
-        .Upload { .. } | .Uploaded { .. } | .Check { .. } | .Checked { .. } => .None,
+        .Upload { .. } | .Uploaded { .. } | .RivalSnapshot { .. } | .Check { .. } | .Checked { .. } => .None,
     }
 }
 
@@ -123,9 +129,11 @@ priv struct World {
     core: Execution,
     /// Sorted by nothing: ops finish in any order, so their order here only names the state.
     ops: Vec<Op>,
-    /// The owner record: `saved[e]` is the last commit saved while `e` was current, and the last
-    /// index is the current epoch. A frame that lands under an older epoch saves nothing.
+    /// The object store: `saved[e]` is the last commit stored under epoch `e`, or 0 for nothing, and
+    /// the last index is the current epoch. Late frames still land under the epoch they were sent in.
     saved: Vec<u64>,
+    /// The highest commit an answer has stood on.
+    told: u64,
     /// Whether the current epoch is this node's.
     ours: bool,
     /// The local database.
@@ -144,6 +152,7 @@ priv struct ExecModel {
     rivals: u64 = 1,
     unknowns: u64 = 1,
     failures: bool = true,
+    held_limit: u64 = 1_000,
     bug: GateBug = .None,
 }
 
@@ -155,21 +164,34 @@ priv fn World.blame(mut w: World, wrong: Wrong) {
 
 priv fn World.epoch(w: World) -> u64 { w.saved.len() - 1 }
 
+/// What a restore finds now: the last commit of the newest epoch that has stored anything.
+priv fn World.restorable(w: World) -> u64 {
+    let seq: u64 = 0
+    for s in w.saved { if s > 0 { seq = s } }
+    seq
+}
+
 /// Feed the core one event and take on what it asks for.
 priv fn World.feed(mut w: World, bug: GateBug, move event: ExecEvent) {
     let extra: Vec<ExecEffect> = []
     plant_before(mut w.core, bug, event, mut extra)
     let committed = event is .Committed { .. }
     let durable = event is .FrameDurable { .. }
+    let loaded = event is .Loaded { .. }
     // Time stands still: the limits are zero, so a tick is due whenever it has something to do.
     let effects = w.core.step(0, move event)
     if (bug is .ReleaseAtCommit && committed) || (bug is .SkipLeaseCheck && durable) {
         release_early(mut w.core, durable, mut effects)
     }
+    if bug is .TrustRestored && loaded {
+        w.core.slots[0].active.durable = w.local
+        effects.retain { x => !(x is .Persist { .. }) }
+    }
     effects.append_move(move extra)
     for effect in effects { World.perform(mut w, effect) }
     let running = w.ops.count { op => op.message().is_some() || op is .Abort { handler, .. } && handler }
     if running > 1 { World.blame(mut w, .TwoHandlers) }
+    if World.restorable(w) < w.told { World.blame(mut w, .Vanished) }
     // With nothing left to hear and no tick to come, nobody will ever answer.
     if w.ops.is_empty() && w.core.next_wakeup_ms().is_none() && w.sent.any({ m => !m.answered }) {
         World.blame(mut w, .NeverAnswered)
@@ -206,6 +228,7 @@ priv fn World.perform(mut w: World, effect: ExecEffect) {
             if message <= w.last_replied { World.blame(mut w, .OutOfOrder) }
             w.last_replied = message
             let m = w.sent[message - 1]
+            w.told = std.num.max(w.told, m.seq)
             if !m.finished || w.saved[m.epoch] < m.seq {
                 World.blame(mut w, .ReplyNotDurable)
             } else if !m.cleared {
@@ -249,9 +272,9 @@ priv fn World.complete(mut w: World, bug: GateBug, op: Op) {
     let _ = take_op(mut w, op)
     match op {
         .Load { work } => {
-            // Claiming moves the epoch on, and restoring reads what the older epochs saved.
-            let seq = w.saved[World.epoch(w)]
-            w.saved.push(seq)
+            // Claiming moves the epoch on. Restoring reads what is stored, and stores nothing.
+            let seq = World.restorable(w)
+            w.saved.push(0)
             w.ours = true
             w.local = seq
             let epoch = World.epoch(w)
@@ -259,7 +282,7 @@ priv fn World.complete(mut w: World, bug: GateBug, op: Op) {
         },
         .Handle { work, .. } => {
             w.ops.push(op)
-            World.feed(mut w, bug, .Returned { actor, work, result: .Ok { reply: [], sends: [], timers: .None } })
+            World.feed(mut w, bug, .Returned { actor, work, result: .Ok { reply: [], sends: [], timers: .None, timer: .None } })
         },
         .Commit { work, message } => {
             w.local += 1
@@ -271,8 +294,12 @@ priv fn World.complete(mut w: World, bug: GateBug, op: Op) {
             World.feed(mut w, bug, .RolledBack { actor, work })
         },
         .Upload { epoch, seq } => {
-            if epoch == World.epoch(w) { w.saved[epoch] = std.num.max(w.saved[epoch], seq) }
+            w.saved[epoch] = std.num.max(w.saved[epoch], seq)
             w.ops.push(.Uploaded { epoch, seq })
+        },
+        .RivalSnapshot { epoch, seq } => {
+            w.saved[epoch] = seq
+            if World.restorable(w) < w.told { World.blame(mut w, .Vanished) }
         },
         .Uploaded { epoch, seq } => World.feed(mut w, bug, .FrameDurable { actor, epoch, seq }),
         .Check { epoch, check } => {
@@ -296,12 +323,13 @@ priv fn World.complete(mut w: World, bug: GateBug, op: Op) {
 
 impl verify.Model<World, Act> for ExecModel {
     fn init(m: Self, mut out: Vec<World>) {
-        let core = Execution.new(.{ idle_ms: 0, check_retry_ms: 0 })
+        let core = Execution.new(.{ idle_ms: 0, check_retry_ms: 0, held_limit: m.held_limit })
         let _ = core.step(0, .LeaseReady)
         out.push(World {
             core,
             ops: [],
             saved: [0],
+            told: 0,
             ours: false,
             local: 0,
             sent: [],
@@ -341,7 +369,9 @@ impl verify.Model<World, Act> for ExecModel {
             .Rival => {
                 w.rivals_left -= 1
                 w.ours = false
-                w.saved.push(w.saved[World.epoch(w)])
+                let seq = World.restorable(w)
+                w.saved.push(0)
+                if seq > 0 { w.ops.push(.RivalSnapshot { epoch: World.epoch(w), seq }) }
             },
             .HearLoss => {
                 let epoch = w.core.epoch(ACTOR) ?? 0
@@ -369,7 +399,7 @@ impl verify.Model<World, Act> for ExecModel {
                 let .Abort { work, handler, .. } = op else { return .None }
                 let _ = take_op(mut w, op)
                 w.ops.push(.Abort { work, handler, reported: true })
-                World.feed(mut w, m.bug, .Returned { actor: actor.clone(), work, result: .Ok { reply: [], sends: [], timers: .None } })
+                World.feed(mut w, m.bug, .Returned { actor: actor.clone(), work, result: .Ok { reply: [], sends: [], timers: .None, timer: .None } })
                 World.feed(mut w, m.bug, .Committed { actor, work, seq: 99 })
             },
         }
@@ -386,7 +416,7 @@ impl verify.Model<World, Act> for ExecModel {
 priv fn plant_before(mut core: Execution, bug: GateBug, event: ExecEvent, mut out: Vec<ExecEffect>) {
     if core.slots.is_empty() { return }
     match bug {
-        .None | .ReleaseAtCommit | .SkipLeaseCheck => {},
+        .None | .ReleaseAtCommit | .SkipLeaseCheck | .TrustRestored => {},
         .LateTicketJoinsCheck => {
             if event is .LeaseChecked { verdict: .Current, .. } && core.slots[0].active.check is .Out { check, .. } {
                 let durable = core.slots[0].active.durable
@@ -428,6 +458,7 @@ test "in every reachable order, one handler runs at a time and no reply leaves b
     let stale_frame = false
     let waits_for_abort = false
     let unloaded_clean = false
+    let hidden = false
     for i in 0..space.states_len() {
         let .Some(w) = space.get_cloned(i) else { continue }
         let answered = w.sent.count { m => m.answered }
@@ -437,6 +468,8 @@ test "in every reachable order, one handler runs at a time and no reply leaves b
         }
         if w.sent.any({ m => m.answered && m.finished && !m.cleared }) { answered_unsaved = true }
         if w.ops.any({ op => op is .Upload { epoch, .. } && epoch < World.epoch(w) }) { stale_frame = true }
+        // An owner in between stored less than the owner before it had, so a restore now loses commits.
+        if w.saved.any({ seq => seq > World.restorable(w) }) { hidden = true }
         if w.ops.any({ op => op is .Abort { .. } }) && w.core.waiting(ACTOR) > 0 { waits_for_abort = true }
     }
     assert all_saved
@@ -444,10 +477,19 @@ test "in every reachable order, one handler runs at a time and no reply leaves b
     assert stale_frame
     assert waits_for_abort
     assert unloaded_clean
+    assert hidden
 }
 
 test "the same with two takeovers and two lost checks" {
     let _ = verify.spec<ExecModel, World, Act>(ExecModel { messages: 2, rivals: 2, unknowns: 2 }).explore(.{ name: "exec" })
+}
+
+test "the same with room for one finished run, so the gate holds the handlers back" {
+    let space = verify.spec<ExecModel, World, Act>(ExecModel { held_limit: 1 }).explore(.{ name: "exec" })
+    for i in 0..space.states_len() {
+        let .Some(w) = space.get_cloned(i) else { continue }
+        assert w.core.held(ACTOR) <= 1
+    }
 }
 
 priv fn caught(name: str, bug: GateBug, wrong: Wrong) -> verify.BreakVerdict {
@@ -462,5 +504,6 @@ test "the check notices each planted bug" {
         caught("success on lease loss", .SuccessOnLeaseLoss, .ReplyNotDurable),
         caught("second handler", .SecondHandler, .TwoHandlers),
         caught("reload beside a handler", .ReloadBesideHandler, .TwoHandlers),
+        caught("trust restored state", .TrustRestored, .ReplyNotDurable),
     ])
 }

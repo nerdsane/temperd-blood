@@ -7,15 +7,21 @@ namespace dst
 //
 // One account's rows:
 //   bal           the balance, in decimal
-//   op/<id>       a request that took effect: `d <amount>`, `w <amount>` or `t <amount>`
+//   op/<id>       a request that took effect: `d <amount>`, `w <amount>`, `t <amount>` or `x <amount>`
 //   sched/<id>    a scheduled credit that has not fired: its amount
 //   credit/<id>   a scheduled credit that has: its amount
+//   out/<id>      a transfer the other account has not confirmed: `<to> <amount>`
+//   sent/<id>     a transfer it has: `<to> <amount>`
+//   in/<id>       a transfer from another account: `<from> <amount>`
 //   timers        the actor's `execution.TimerTable`
 
 /// Firings that may fail before a timer is dropped. More than any storm makes fail.
 priv const TIMER_RETRIES: u64 = 1_000_000
 
-/// The error of a withdrawal the balance does not cover. It is an answer and not worth a retry.
+/// How long an account waits for a transfer's confirmation before its timer asks again.
+priv const RESEND_MS: u64 = 700
+
+/// The error of a withdrawal or transfer the balance does not cover. It is an answer and not worth a retry.
 priv const REFUSED: str = "insufficient funds"
 
 @derive(Copy, Eq, Show)
@@ -26,6 +32,13 @@ pub enum OpKind {
     /// A credit that a durable timer makes, `delay_ms` from now.
     Schedule { delay_ms: u64 },
     Balance,
+    /// Move money to another account. The debit commits here, and the credit there once this one is
+    /// stored. A timer asks again until the other account confirms.
+    Transfer { to: u64 },
+    /// One account's request to another: take this transfer.
+    Credit { from: u64 },
+    /// The answer to it: the transfer has arrived.
+    Confirm,
 }
 
 /// One thing the client wants done once, however many times it has to ask.
@@ -38,41 +51,51 @@ pub struct Op {
 }
 
 pub fn Op.encode(op: Op) -> Vec<u8> {
-    let (word, delay) = match op.kind {
+    let (word, extra) = match op.kind {
         .Deposit => ("d", 0u64),
         .Withdraw => ("w", 0u64),
         .Schedule { delay_ms } => ("t", delay_ms),
         .Balance => ("b", 0u64),
+        .Transfer { to } => ("x", to),
+        .Credit { from } => ("c", from),
+        .Confirm => ("k", 0u64),
     }
-    std.bytes.of_str("$word ${op.id} ${op.amount} $delay")
+    std.bytes.of_str("$word ${op.id} ${op.amount} $extra")
 }
 
 pub fn Op.decode(actor: u64, body: Vec<u8>) -> Option<Op> {
     let text = (try body.to_str()).ok()?
     let parts = text.split(" ")
     if parts.len() != 4 { return .None }
-    let delay_ms = number(parts[3])?
+    let extra = number(parts[3])?
     let kind: OpKind = if parts[0] == "d" {
         .Deposit
     } else if parts[0] == "w" {
         .Withdraw
     } else if parts[0] == "t" {
-        .Schedule { delay_ms }
+        .Schedule { delay_ms: extra }
     } else if parts[0] == "b" {
         .Balance
+    } else if parts[0] == "x" {
+        .Transfer { to: extra }
+    } else if parts[0] == "c" {
+        .Credit { from: extra }
+    } else if parts[0] == "k" {
+        .Confirm
     } else {
         return .None
     }
     .Some(Op { id: number(parts[1])?, actor, kind, amount: number(parts[2])? })
 }
 
-/// The row that says this request took effect. Reading the balance leaves none.
+/// The row that says this client's request took effect. Reading the balance leaves none.
 pub fn Op.row(op: Op) -> Option<str> {
     match op.kind {
         .Deposit => .Some("d ${op.amount}"),
         .Withdraw => .Some("w ${op.amount}"),
         .Schedule { .. } => .Some("t ${op.amount}"),
-        .Balance => .None,
+        .Transfer { .. } => .Some("x ${op.amount}"),
+        .Balance | .Credit { .. } | .Confirm => .None,
     }
 }
 
@@ -148,30 +171,71 @@ priv fn load_number(mut db: storage.ActorDb, key: str) -> Option<u64> needs { st
 
 priv fn put(key: str, value: str) -> storage.Mutation { .Put { key: key.clone(), val: std.bytes.of_str(value) } }
 
-/// Run one handler against the committed rows. `trip` makes a timer's firing fail.
-priv fn handle(mut db: storage.ActorDb, now_ms: u64, work: u64, run: execution.Run, trip: bool) -> OpenRun needs { std.sys.Fs } fails { storage.DbError, BadAccount } {
+/// `<account> <amount>`, as the rows of a transfer hold it.
+priv fn load_transfer(mut db: storage.ActorDb, key: str) -> Option<(u64, u64)> needs { std.sys.Fs } fails { storage.DbError, BadAccount } {
+    let .Some(bytes) = db.get(key)? else { return .None }
+    let .Some(t) = transfer_in((try bytes.to_str()).ok() ?? "") else { fail BadAccount {} }
+    .Some(t)
+}
+
+priv fn transfer_in(text: str) -> Option<(u64, u64)> {
+    let parts = text.split(" ")
+    if parts.len() != 2 { return .None }
+    .Some((number(parts[0])?, number(parts[1])?))
+}
+
+/// What account `me` sends to `to` for this transfer, the first time and every time after.
+priv fn credit_request(me: u64, id: u64, to: u64, amount: u64) -> execution.Outgoing {
+    execution.Outgoing { to: "acct-$to", body: Op { id, actor: to, kind: .Credit { from: me }, amount }.encode() }
+}
+
+/// Run one handler of account `me` against its committed rows. `trip` makes a timer's firing fail.
+priv fn handle(mut db: storage.ActorDb, me: u64, now_ms: u64, work: u64, run: execution.Run, trip: bool) -> OpenRun needs { std.sys.Fs } fails { storage.DbError, BadAccount } {
     let open = OpenRun { work, ops: [], table: .None, result: .Failed { error: "unset", timer: .None } }
     let balance = load_number(mut db, "bal")? ?? 0
     let table = load_table(mut db)?
     let reply: Vec<u8> = []
     let sends: Vec<execution.Outgoing> = []
+    let fired: Option<str> = .None
     match run {
         .Message { message } => {
-            let .Some(op) = Op.decode(0, message.body) else { fail BadAccount {} }
-            let repeat = db.get("op/${op.id}")?.is_some()
-            if op.kind is .Withdraw && !repeat && op.amount > balance {
+            let .Some(op) = Op.decode(me, message.body) else { fail BadAccount {} }
+            let repeat = match op.kind {
+                .Credit { .. } => db.get("in/${op.id}")?.is_some(),
+                .Confirm => db.get("out/${op.id}")?.is_none(),
+                _ => db.get("op/${op.id}")?.is_some(),
+            }
+            if op.kind is .Withdraw | .Transfer { .. } && !repeat && op.amount > balance {
                 open.result = .Failed { error: REFUSED.clone(), timer: .None }
                 return open
             }
             // A repeat is answered from what the first one left.
-            if !repeat && op.row() is .Some(row) {
-                open.ops.push(put("op/${op.id}", row))
+            if !repeat && !(op.kind is .Balance) {
+                if op.row() is .Some(row) { open.ops.push(put("op/${op.id}", row)) }
                 match op.kind {
                     .Deposit => balance += op.amount,
                     .Withdraw => balance -= op.amount,
                     .Schedule { delay_ms } => {
                         open.ops.push(put("sched/${op.id}", "${op.amount}"))
                         table.set("${op.id}", now_ms + delay_ms, TIMER_RETRIES)
+                        open.table = .Some(table.clone())
+                    },
+                    .Transfer { to } => {
+                        balance -= op.amount
+                        open.ops.push(put("out/${op.id}", "$to ${op.amount}"))
+                        table.set("x${op.id}", now_ms + RESEND_MS, TIMER_RETRIES)
+                        open.table = .Some(table.clone())
+                        sends.push(credit_request(me, op.id, to, op.amount))
+                    },
+                    .Credit { from } => {
+                        balance += op.amount
+                        open.ops.push(put("in/${op.id}", "$from ${op.amount}"))
+                    },
+                    .Confirm => {
+                        let .Some((to, amount)) = load_transfer(mut db, "out/${op.id}")? else { fail BadAccount {} }
+                        open.ops.push(.Delete { key: "out/${op.id}" })
+                        open.ops.push(put("sent/${op.id}", "$to $amount"))
+                        let _ = table.cancel("x${op.id}")
                         open.table = .Some(table.clone())
                     },
                     .Balance => {},
@@ -190,14 +254,22 @@ priv fn handle(mut db: storage.ActorDb, now_ms: u64, work: u64, run: execution.R
                 open.result = .Failed { error: "the credit failed", timer: .Some(row.name.clone()) }
                 return open
             }
-            let .Some(amount) = load_number(mut db, "sched/${row.name}")? else { fail BadAccount {} }
-            open.ops.push(.Delete { key: "sched/${row.name}" })
-            open.ops.push(put("credit/${row.name}", "$amount"))
-            open.ops.push(put("bal", "${balance + amount}"))
+            fired = .Some(row.name.clone())
             let _ = table.cancel(row.name)
+            if id_after(row.name, "x") is .Some(id) {
+                // No confirmation yet. The other account takes a transfer once, however often it hears.
+                let .Some((to, amount)) = load_transfer(mut db, "out/$id")? else { fail BadAccount {} }
+                table.set(row.name, now_ms + RESEND_MS, TIMER_RETRIES)
+                sends.push(credit_request(me, id, to, amount))
+            } else {
+                let .Some(amount) = load_number(mut db, "sched/${row.name}")? else { fail BadAccount {} }
+                open.ops.push(.Delete { key: "sched/${row.name}" })
+                open.ops.push(put("credit/${row.name}", "$amount"))
+                open.ops.push(put("bal", "${balance + amount}"))
+                // The receipt leaves only when the credit cannot be lost.
+                sends.push(execution.Outgoing { to: "client", body: std.bytes.of_str(row.name) })
+            }
             open.table = .Some(table.clone())
-            // The receipt leaves only when the credit cannot be lost.
-            sends.push(execution.Outgoing { to: "client", body: std.bytes.of_str(row.name) })
         },
         .Retry { timer } => {
             let _ = table.failed(timer, now_ms)
@@ -218,7 +290,7 @@ priv fn handle(mut db: storage.ActorDb, now_ms: u64, work: u64, run: execution.R
         },
     }
     let timers: Option<execution.TimerChange> = if open.table is .Some(t) { .Some(t.change()) } else { .None }
-    open.result = .Ok { reply, sends, timers }
+    open.result = .Ok { reply, sends, timers, timer: fired }
     open
 }
 
@@ -246,11 +318,13 @@ pub struct Told {
     ops: Map<u64, str>,
     /// Credits with a receipt.
     credits: Set<u64>,
+    /// Transfers from other accounts that this one confirmed.
+    taken: Set<u64>,
     /// The latest transaction any answer came from.
     txid: u64,
 }
 
-pub fn Told.new() -> Told { Told { ops: Map.new(), credits: Set.new(), txid: 0 } }
+pub fn Told.new() -> Told { Told { ops: Map.new(), credits: Set.new(), taken: Set.new(), txid: 0 } }
 
 /// The change files a restore would use, in order, read back from the store.
 priv fn restorable_frames(mut files: storage.ObjectMap, actor: str) -> Vec<storage.Frame> fails { BadAccount } {
@@ -301,25 +375,32 @@ pub fn Books.text(b: Books, key: str) -> str {
     bytes.to_str() ?? ""
 }
 
-/// Scheduled credits that have not fired.
-pub fn Books.pending(b: Books) -> u64 {
+/// Rows of this kind, such as `sched/`.
+pub fn Books.count(b: Books, prefix: str) -> u64 {
     let n: u64 = 0
-    for key in b.rows.keys_view() { if key.starts_with("sched/") { n += 1 } }
+    for key in b.rows.keys_view() { if key.starts_with(prefix) { n += 1 } }
     n
 }
 
-/// The first way the account contradicts itself. Its balance is its deposits and credits less its
-/// withdrawals, each scheduled credit is waiting with a timer or paid once, and nothing is overdrawn.
+/// Scheduled credits that have not fired, and transfers not confirmed.
+pub fn Books.pending(b: Books) -> u64 { b.count("sched/") + b.count("out/") }
+
+/// The timer table a restore would find, or `None` if it does not read back.
+pub fn Books.table(b: Books) -> Option<execution.TimerTable> {
+    let .Some(bytes) = b.rows.get_view("timers") else { return .Some(execution.TimerTable.new()) }
+    decode_table(bytes)
+}
+
+/// The first way the account contradicts itself. Its balance is what came in less what went out, each
+/// scheduled credit is waiting with a timer or paid once, each transfer is waiting with a timer or
+/// confirmed once, and nothing is overdrawn.
 pub fn Books.fault(b: Books) -> Option<str> {
     let income: u64 = 0
     let spent: u64 = 0
     let scheduled: u64 = 0
     let paid: u64 = 0
-    let table = execution.TimerTable.new()
-    if b.rows.get_view("timers") is .Some(bytes) {
-        let .Some(t) = decode_table(bytes) else { return .Some("the timer table does not read back") }
-        table = t
-    }
+    let transfers: u64 = 0
+    let .Some(table) = b.table() else { return .Some("the timer table does not read back") }
     for key in b.rows.keys_view() {
         if id_after(key, "op/").is_some() {
             let text = b.text(key)
@@ -327,6 +408,15 @@ pub fn Books.fault(b: Books) -> Option<str> {
             if text.starts_with("d ") { income += amount }
             if text.starts_with("w ") { spent += amount }
             if text.starts_with("t ") { scheduled += 1 }
+            if text.starts_with("x ") { spent += amount; transfers += 1 }
+        }
+        if id_after(key, "in/").is_some() {
+            let .Some((_, amount)) = transfer_in(b.text(key)) else { return .Some("$key does not read back") }
+            income += amount
+        }
+        if id_after(key, "out/") is .Some(id) {
+            if b.rows.contains("sent/$id") { return .Some("transfer $id is both waiting and confirmed") }
+            if !table.rows.any({ r => r.name == "x$id" }) { return .Some("transfer $id has no timer") }
         }
         if id_after(key, "sched/") is .Some(id) {
             if b.rows.contains("credit/$id") { return .Some("credit $id is both waiting and paid") }
@@ -341,9 +431,10 @@ pub fn Books.fault(b: Books) -> Option<str> {
             }
         }
     }
-    let waiting = b.pending()
+    let (waiting, owed) = (b.count("sched/"), b.count("out/"))
     if waiting + paid != scheduled { return .Some("$scheduled credits scheduled, $waiting waiting and $paid paid") }
-    if table.rows.len() != waiting { return .Some("$waiting credits waiting on ${table.rows.len()} timers") }
+    if owed + b.count("sent/") != transfers { return .Some("$transfers transfers made, $owed waiting and ${b.count("sent/")} confirmed") }
+    if table.rows.len() != waiting + owed { return .Some("${waiting + owed} credits and transfers waiting on ${table.rows.len()} timers") }
     if spent > income { return .Some("spent $spent of $income") }
     let balance = b.number("bal") ?? 0
     if balance != income - spent { return .Some("balance $balance, books say ${income - spent}") }
@@ -359,6 +450,9 @@ pub fn Told.lost(t: Told, b: Books) -> Option<str> {
     }
     for id in t.credits.items_view() {
         if !b.rows.contains("credit/$id") { return .Some("credit $id was acknowledged and is gone") }
+    }
+    for id in t.taken.items_view() {
+        if !b.rows.contains("in/$id") { return .Some("transfer $id was confirmed and is gone") }
     }
     .None
 }

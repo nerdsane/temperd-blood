@@ -9,6 +9,11 @@
 /// outside until its LTX frame is in the object store and an ownership check that began after that
 /// has found this node still the owner. Without the second half, a frame written under a lost epoch
 /// looks saved, and the next owner never reads it.
+///
+/// A restored database is no exception. Its frames lie under older epochs, where a late snapshot
+/// from an owner in between can still hide the newest of them from the next restore. So a load asks
+/// for the restored state to be stored again under its own epoch, and what a handler read from it
+/// waits for that. Handlers may run in the meantime.
 namespace execution
 
 @derive(Copy, Eq, Hash)
@@ -21,6 +26,9 @@ pub struct ExecConfig {
     pub idle_ms: u64 = 300_000,
     /// The wait before an ownership check with an unknown answer is tried again.
     pub check_retry_ms: u64 = 250,
+    /// Finished runs one actor may hold behind the reply gate. Each keeps its changes in memory until
+    /// they are stored, so a store that is slow to take them has to slow the actor down.
+    pub held_limit: u64 = 1_000,
 }
 
 /// One message for an actor. `id` names it in the one `Reply` or `Refuse` it gets.
@@ -76,8 +84,9 @@ pub enum Run {
 /// How a run ended, with its transaction still open unless it is `NothingDue`.
 @derive(Eq, Hash, Show)
 pub enum RunResult {
-    /// `timers` is what the open transaction holds, if this run touched the timer table.
-    Ok { reply: Vec<u8>, sends: Vec<Outgoing>, timers: Option<TimerChange> },
+    /// `timers` is what the open transaction holds, if this run touched the timer table. `timer`
+    /// names the timer a `Run.Timer` fired, because its commit can still fail.
+    Ok { reply: Vec<u8>, sends: Vec<Outgoing>, timers: Option<TimerChange>, timer: Option<str> },
     /// `timer` names the timer a `Run.Timer` was firing.
     Failed { error: str, timer: Option<str> },
     /// A run with no caller found nothing to do and has closed its transaction.
@@ -98,7 +107,8 @@ pub enum ExecEvent {
     Deliver { actor: str, message: Message },
     /// Load this actor because a wake entry names it. It takes no mailbox place.
     Wake { actor: str },
-    /// Answers `Load`: this node owns the actor at `epoch`, and its database is at `seq`.
+    /// Answers `Load`: this node owns the actor at `epoch`, and its database is at `seq`, which is 0
+    /// for a new actor. `Persist` follows, because nothing is stored under `epoch` yet.
     Loaded { actor: str, work: u64, epoch: u64, seq: u64, timers: TimerChange },
     LoadFailed { actor: str, work: u64, reason: RefuseReason },
     /// Answers `Start`.
@@ -112,7 +122,8 @@ pub enum ExecEvent {
     CommitFailed { actor: str, work: u64, error: str },
     /// Answers `Rollback`. The next handler sees the actor as the last commit left it.
     RolledBack { actor: str, work: u64 },
-    /// Answers `Persist`: the object store holds every frame up to `seq`, written under `epoch`.
+    /// Answers `Persist`: `epoch` has stored everything up to `seq`, so a restore finds at least that
+    /// whatever an earlier owner still sends. Frames of an older epoch do not count.
     FrameDurable { actor: str, epoch: u64, seq: u64 },
     /// Answers `CheckLease`.
     LeaseChecked { actor: str, epoch: u64, check: u64, verdict: LeaseVerdict },
@@ -140,7 +151,8 @@ pub enum ExecEffect {
     Commit { actor: str, epoch: u64, work: u64, edit: EntryEdit },
     /// Roll back and rebuild what the handler kept in memory. Answer `RolledBack`.
     Rollback { actor: str, work: u64 },
-    /// Store every frame up to `seq` in the object store. Answer `FrameDurable`.
+    /// Store everything up to `seq` under `epoch`: after a load a snapshot of what was restored, and
+    /// after that each commit's frame. Answer `FrameDurable`.
     Persist { actor: str, epoch: u64, seq: u64 },
     /// Read the owner record now and say whether `epoch` is still current. Answer `LeaseChecked`.
     CheckLease { actor: str, epoch: u64, check: u64 },
@@ -183,6 +195,8 @@ priv struct Running {
     work: u64,
     kind: RunKind,
     phase: RunPhase,
+    /// The timer that a retry run must come for if this run rolls back.
+    timer: Option<str>,
 }
 
 /// `Run` without the message's body.
@@ -198,7 +212,7 @@ priv enum RunPhase {
     /// The commit waits for the bucket to confirm its wake entry.
     HoldingEntry { done: Done },
     Committing { done: Done },
-    RollingBack { error: str, timer: Option<str> },
+    RollingBack { error: str },
 }
 
 /// What a handler that returned OK leaves for its ticket.
@@ -250,7 +264,7 @@ priv struct Slot {
 @derive(Eq, Hash)
 priv struct Active {
     epoch: u64,
-    /// The last commit in the local database, and the last one the object store holds.
+    /// The last commit in the local database, and the last one stored under this epoch.
     committed: u64,
     durable: u64,
     /// Finished runs behind the gate, oldest first, so their `seq` never falls.
@@ -339,7 +353,7 @@ pub fn Execution.step(mut e: Execution, now_ms: u64, move event: ExecEvent) -> V
         .Wake { actor } => Execution.wake(mut e, move actor, mut out),
         .Loaded { actor, work, epoch, seq, timers } => {
             let .Some(i) = Execution.find(e, actor) else { return out }
-            loaded(mut e.slots[i], now_ms, work, epoch, seq, move timers, mut e.next_id, mut out)
+            loaded(mut e.slots[i], e.config, now_ms, work, epoch, seq, move timers, mut e.next_id, mut out)
         },
         .LoadFailed { actor, work, reason } => {
             let .Some(i) = Execution.find(e, actor) else { return out }
@@ -350,7 +364,7 @@ pub fn Execution.step(mut e: Execution, now_ms: u64, move event: ExecEvent) -> V
         },
         .Returned { actor, work, result } => {
             let .Some(i) = Execution.find(e, actor) else { return out }
-            returned(mut e.slots[i], now_ms, work, move result, mut e.next_id, mut out)
+            returned(mut e.slots[i], e.config, now_ms, work, move result, mut e.next_id, mut out)
         },
         .Planned { actor, work, edit, retire, wait } => {
             let .Some(i) = Execution.find(e, actor) else { return out }
@@ -366,7 +380,7 @@ pub fn Execution.step(mut e: Execution, now_ms: u64, move event: ExecEvent) -> V
         },
         .Committed { actor, work, seq } => {
             let .Some(i) = Execution.find(e, actor) else { return out }
-            committed(mut e.slots[i], now_ms, work, seq, mut e.next_id, mut out)
+            committed(mut e.slots[i], e.config, now_ms, work, seq, mut e.next_id, mut out)
         },
         .CommitFailed { actor, work, error } => {
             let .Some(i) = Execution.find(e, actor) else { return out }
@@ -374,7 +388,7 @@ pub fn Execution.step(mut e: Execution, now_ms: u64, move event: ExecEvent) -> V
         },
         .RolledBack { actor, work } => {
             let .Some(i) = Execution.find(e, actor) else { return out }
-            rolled_back(mut e.slots[i], now_ms, work, mut e.next_id, mut out)
+            rolled_back(mut e.slots[i], e.config, now_ms, work, mut e.next_id, mut out)
         },
         .FrameDurable { actor, epoch, seq } => {
             let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
@@ -390,6 +404,7 @@ pub fn Execution.step(mut e: Execution, now_ms: u64, move event: ExecEvent) -> V
                     release(mut e.slots[i], now_ms, covers, mut out)
                     e.slots[i].active.check = .None
                     start_check(mut e.slots[i], mut e.next_id, mut out)
+                    start_next(mut e.slots[i], e.config, mut e.next_id, mut out)
                 },
                 .Unknown => { e.slots[i].active.check = .RetryAt { at_ms: now_ms + e.config.check_retry_ms } },
                 .Lost => Execution.lose(mut e, i, mut out),
@@ -415,17 +430,17 @@ pub fn Execution.step(mut e: Execution, now_ms: u64, move event: ExecEvent) -> V
         .TimerDue { actor, epoch } => {
             let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
             e.slots[i].active.timer_due = true
-            start_next(mut e.slots[i], mut e.next_id, mut out)
+            start_next(mut e.slots[i], e.config, mut e.next_id, mut out)
         },
         .ReconcileWanted { actor, epoch } => {
             let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
             e.slots[i].active.reconcile = true
-            start_next(mut e.slots[i], mut e.next_id, mut out)
+            start_next(mut e.slots[i], e.config, mut e.next_id, mut out)
         },
         .CleanupWanted { actor, epoch, entry } => {
             let .Some(i) = Execution.find_active(e, actor, epoch) else { return out }
             if !e.slots[i].active.cleanups.contains(entry) { e.slots[i].active.cleanups.push(entry) }
-            start_next(mut e.slots[i], mut e.next_id, mut out)
+            start_next(mut e.slots[i], e.config, mut e.next_id, mut out)
         },
     }
     out
@@ -519,7 +534,7 @@ priv fn Execution.deliver(mut e: Execution, now_ms: u64, move actor: str, move m
     if e.slots[i].state is .Unloaded {
         Execution.settle(mut e, i, mut out)
     } else {
-        start_next(mut e.slots[i], mut e.next_id, mut out)
+        start_next(mut e.slots[i], e.config, mut e.next_id, mut out)
     }
 }
 
@@ -563,22 +578,23 @@ priv fn Execution.settle(mut e: Execution, i: u64, mut out: Vec<ExecEffect>) {
     }
 }
 
-priv fn loaded(mut s: Slot, now_ms: u64, work: u64, epoch: u64, seq: u64, move timers: TimerChange, mut next_id: u64, mut out: Vec<ExecEffect>) {
+priv fn loaded(mut s: Slot, config: ExecConfig, now_ms: u64, work: u64, epoch: u64, seq: u64, move timers: TimerChange, mut next_id: u64, mut out: Vec<ExecEffect>) {
     if !(s.state is .Loading { work: w } && w == work) { return }
     s.state = .Ready
     s.woken = false
-    // A restored database holds only what the object store does.
-    s.active = Active { epoch, committed: seq, durable: seq, idle_since_ms: now_ms, ..Active.blank() }
+    s.active = Active { epoch, committed: seq, idle_since_ms: now_ms, ..Active.blank() }
     out.push(.TimersLoaded { actor: s.actor.clone(), epoch, change: timers })
-    start_next(mut s, mut next_id, mut out)
+    // A new actor has no state a late snapshot could hide.
+    if seq > 0 { out.push(.Persist { actor: s.actor.clone(), epoch, seq }) }
+    start_next(mut s, config, mut next_id, mut out)
 }
 
 // ---- Running ----
 
-/// Give the handler slot to whatever goes next, if it is free. A retry goes ahead of everything,
+/// Give the handler slot to whatever goes next, if it is free and the gate is not full. A retry goes ahead of everything,
 /// and the wake entry's upkeep goes next. After those, a message and a due timer take turns.
-priv fn start_next(mut s: Slot, mut next_id: u64, mut out: Vec<ExecEffect>) {
-    if !(s.state is .Ready) { return }
+priv fn start_next(mut s: Slot, config: ExecConfig, mut next_id: u64, mut out: Vec<ExecEffect>) {
+    if !(s.state is .Ready) || s.active.tickets.len() >= config.held_limit { return }
     let timer_turn = s.active.timer_due && (s.mailbox.is_empty() || !s.active.timer_ran_last)
     let run: Run = if s.active.retry.take() is .Some(timer) {
         .Retry { timer }
@@ -597,6 +613,10 @@ priv fn start_next(mut s: Slot, mut next_id: u64, mut out: Vec<ExecEffect>) {
     } else {
         return
     }
+    start_run(mut s, move run, mut next_id, mut out)
+}
+
+priv fn start_run(mut s: Slot, move run: Run, mut next_id: u64, mut out: Vec<ExecEffect>) {
     let kind: RunKind = match run {
         .Message { message } => .Message { id: message.id },
         .Timer => .Timer,
@@ -604,8 +624,9 @@ priv fn start_next(mut s: Slot, mut next_id: u64, mut out: Vec<ExecEffect>) {
         .Reconcile => .Reconcile,
         .Cleanup { entry } => .Cleanup { entry: entry.clone() },
     }
+    let timer: Option<str> = if run is .Retry { timer: name } { .Some(name.clone()) } else { .None }
     let work = take_id(mut next_id)
-    s.state = .Running(Running { work, kind, phase: .Handling })
+    s.state = .Running(Running { work, kind, phase: .Handling, timer })
     out.push(.Start { actor: s.actor.clone(), epoch: s.active.epoch, work, run })
 }
 
@@ -618,14 +639,15 @@ priv fn take_run(mut s: Slot, work: u64) -> Option<Running> {
     }
 }
 
-priv fn returned(mut s: Slot, now_ms: u64, work: u64, move result: RunResult, mut next_id: u64, mut out: Vec<ExecEffect>) {
+priv fn returned(mut s: Slot, config: ExecConfig, now_ms: u64, work: u64, move result: RunResult, mut next_id: u64, mut out: Vec<ExecEffect>) {
     let .Some(run) = take_run(mut s, work) else { return }
     if !(run.phase is .Handling) {
         s.state = .Running(run)
         return
     }
     match move result {
-        .Ok { reply, sends, timers } => {
+        .Ok { reply, sends, timers, timer } => {
+            if run.kind is .Timer { run.timer = timer }
             let retire: Vec<str> = []
             if run.kind is .Cleanup { entry } { retire.push(entry.clone()) }
             let done = Done { reply, sends, timers: timers.clone(), edit: .Keep, retire }
@@ -641,19 +663,22 @@ priv fn returned(mut s: Slot, now_ms: u64, work: u64, move result: RunResult, mu
             }
             s.state = .Running(run)
         },
-        .Failed { error, timer } => roll_back(mut s, move run, move error, move timer, mut out),
+        .Failed { error, timer } => {
+            if run.kind is .Timer { run.timer = timer }
+            roll_back(mut s, move run, move error, mut out)
+        },
         .NothingDue { timers } => {
             let moving = run.kind is .Reconcile
             s.active.idle_since_ms = now_ms
             out.push(.TimersObserved { actor: s.actor.clone(), epoch: s.active.epoch, change: timers, moving })
-            start_next(mut s, mut next_id, mut out)
+            start_next(mut s, config, mut next_id, mut out)
         },
     }
 }
 
-priv fn roll_back(mut s: Slot, move run: Running, move error: str, move timer: Option<str>, mut out: Vec<ExecEffect>) {
+priv fn roll_back(mut s: Slot, move run: Running, move error: str, mut out: Vec<ExecEffect>) {
     out.push(.Rollback { actor: s.actor.clone(), work: run.work })
-    run.phase = .RollingBack { error, timer }
+    run.phase = .RollingBack { error }
     s.state = .Running(run)
 }
 
@@ -682,7 +707,7 @@ priv fn entry_answered(mut s: Slot, work: u64, stored: bool, mut out: Vec<ExecEf
     if !stored {
         // A plan can fail before it names an entry, when the timer core no longer knows the actor.
         if run.phase is .Planning { .. } | .HoldingEntry { .. } {
-            roll_back(mut s, move run, "the wake entry could not be stored", .None, mut out)
+            roll_back(mut s, move run, "the wake entry could not be stored", mut out)
         } else {
             s.state = .Running(run)
         }
@@ -698,16 +723,18 @@ priv fn entry_answered(mut s: Slot, work: u64, stored: bool, mut out: Vec<ExecEf
     s.state = .Running(run)
 }
 
-priv fn committed(mut s: Slot, now_ms: u64, work: u64, seq: u64, mut next_id: u64, mut out: Vec<ExecEffect>) {
+priv fn committed(mut s: Slot, config: ExecConfig, now_ms: u64, work: u64, seq: u64, mut next_id: u64, mut out: Vec<ExecEffect>) {
     let .Some(run) = take_run(mut s, work) else { return }
-    let Running { kind, phase, .. } = move run
+    let Running { kind, phase, timer, .. } = move run
     let Done { reply, sends, timers, edit, retire } = match move phase {
         .Committing { done } => done,
         other => {
-            s.state = .Running(Running { work, kind, phase: other })
+            s.state = .Running(Running { work, kind, phase: other, timer })
             return
         },
     }
+    // A run that wrote nothing stands on a commit already asked for.
+    let wrote = seq > s.active.committed
     s.active.committed = seq
     s.active.idle_since_ms = now_ms
     if timers is .Some(change) {
@@ -721,31 +748,31 @@ priv fn committed(mut s: Slot, now_ms: u64, work: u64, seq: u64, mut next_id: u6
         if saved.earliest_ms is .Some(at) && at <= now_ms { s.active.timer_due = true }
         out.push(.TimersCommitted { actor: s.actor.clone(), epoch: s.active.epoch, change: saved })
     }
-    if seq > s.active.durable {
+    if wrote {
         out.push(.Persist { actor: s.actor.clone(), epoch: s.active.epoch, seq })
     }
     let message: Option<u64> = if kind is .Message { id } { .Some(id) } else { .None }
     s.active.tickets.push(Ticket { seq, message, outcome: .Ok { reply }, sends, retire })
     start_check(mut s, mut next_id, mut out)
-    start_next(mut s, mut next_id, mut out)
+    start_next(mut s, config, mut next_id, mut out)
 }
 
 priv fn commit_failed(mut s: Slot, work: u64, move error: str, mut out: Vec<ExecEffect>) {
     let .Some(run) = take_run(mut s, work) else { return }
     if run.phase is .Committing { .. } {
-        roll_back(mut s, move run, move error, .None, mut out)
+        roll_back(mut s, move run, move error, mut out)
     } else {
         s.state = .Running(run)
     }
 }
 
-priv fn rolled_back(mut s: Slot, now_ms: u64, work: u64, mut next_id: u64, mut out: Vec<ExecEffect>) {
+priv fn rolled_back(mut s: Slot, config: ExecConfig, now_ms: u64, work: u64, mut next_id: u64, mut out: Vec<ExecEffect>) {
     let .Some(run) = take_run(mut s, work) else { return }
-    let Running { kind, phase, .. } = move run
-    let (error, timer) = match move phase {
-        .RollingBack { error, timer } => (error, timer),
+    let Running { kind, phase, timer, .. } = move run
+    let error = match move phase {
+        .RollingBack { error } => error,
         other => {
-            s.state = .Running(Running { work, kind, phase: other })
+            s.state = .Running(Running { work, kind, phase: other, timer })
             return
         },
     }
@@ -761,10 +788,19 @@ priv fn rolled_back(mut s: Slot, now_ms: u64, work: u64, mut next_id: u64, mut o
         })
         start_check(mut s, mut next_id, mut out)
     } else {
-        // Nobody waits on a timer's error. Its retry run goes next.
+        // Nobody waits on a timer's error. Its retry run goes next, whichever step the firing failed at.
         s.active.retry = timer
     }
-    start_next(mut s, mut next_id, mut out)
+    if kind is .Retry {
+        // The retry run itself could not commit. The timer still may not fire before it, but a broken
+        // disk must not hold up the messages: one goes first, or else the next event tries again.
+        if s.active.tickets.len() < config.held_limit && s.mailbox.try_remove(0) is .Some(message) {
+            s.active.timer_ran_last = false
+            start_run(mut s, .Message { message }, mut next_id, mut out)
+        }
+        return
+    }
+    start_next(mut s, config, mut next_id, mut out)
 }
 
 // ---- The reply gate ----

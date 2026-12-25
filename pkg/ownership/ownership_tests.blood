@@ -353,13 +353,30 @@ test "the last epoch is never passed" {
 }
 
 test "a record that is no longer this grant fences the owner" {
-    let store = MemStore.new()
-    let own = a_node(1)?
-    let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
-    let _ = MemStore.apply(mut store, .Delete { key: "leases/cart" })
-    assert run(mut own, mut store, RENEW_AT, .Timer) == [
-        Effect.Fenced { actor: cart()?, epoch: Epoch { n: 1 }, why: .Superseded },
+    let grant = Lease {
+        actor: cart()?,
+        holder: NodeId { node: 1, boot: 1 },
+        epoch: Epoch { n: 1 },
+        status: .Held,
+        expires_ms: EXPIRES,
+    }
+    // The record is gone, names another owner, or says this grant was given back.
+    let others: Vec<Option<Lease>> = [
+        .None,
+        .Some(Lease { holder: NodeId { node: 2, boot: 1 }, epoch: Epoch { n: 2 }, ..grant.clone() }),
+        .Some(Lease { status: .Released, ..grant.clone() }),
     ]
+    for other in others {
+        let store = MemStore.new()
+        let own = a_node(1)?
+        let _ = run(mut own, mut store, 0, .Acquire { actor: cart()? })
+        let _ = MemStore.apply(mut store, .Delete { key: "leases/cart" })
+        if other is .Some(lease) { let _ = MemStore.apply(mut store, .PutIfAbsent { key: "leases/cart", body: lease.encode() }) }
+        assert run(mut own, mut store, RENEW_AT, .Timer) == [
+            Effect.Fenced { actor: cart()?, epoch: Epoch { n: 1 }, why: .Superseded },
+        ]
+        assert Ownership.authority(own, cart()?, RENEW_AT).is_none()
+    }
 }
 
 test "each actor has its own lease" {

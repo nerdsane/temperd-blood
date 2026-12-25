@@ -28,7 +28,7 @@ test "sixteen clusters at once leave the traces they leave one at a time" {
     // The storm was one: none of this proves much about a quiet night.
     let t = Totals.of(in_turn)
     assert t.crashes >= 16 && t.pauses > 0 && t.failovers >= 16 && t.restores >= 16
-    assert t.unknowns >= 100 && t.timers_fired >= 50 && t.commits >= 400 && t.acked >= 400
+    assert t.unknowns >= 100 && t.timers_fired >= 50 && t.transfers >= 40 && t.commits >= 400 && t.acked >= 400
 }
 
 // ---- The audit has to notice. Each of these plants one bug in the driver. ----
@@ -55,9 +55,9 @@ test "the audit catches a credit that is paid without clearing its timer" {
 }
 
 test "the audit catches an owner that never asks whether its lease still runs" {
-    // The rarest of them: 3 seeds in 10,000. The change has to land after the next owner has read
+    // The rarest of them: 2 seeds in 10,000. The change has to land after the next owner has read
     // the store and before the last one hears that it was replaced.
-    let why = caught(.StaleAuthority, 5_778, 1_000)
+    let why = caught(.StaleAuthority, 9_940, 1_000)
     assert why.contains("acknowledged and is gone")
 }
 
@@ -96,18 +96,6 @@ test "the audit catches books that do not add up, and answers that are gone" {
 
 // ---- Why an answer waits for the new owner's own snapshot ----
 
-/// The one request these effects send.
-priv fn sent(effects: Vec<storage.Effect>) -> (storage.RequestId, storage.StoreOp) fails { std.NotFound } {
-    for e in effects { if e is .Send { id, op } { return (id.clone(), op.clone()) } }
-    fail std.NotFound {}
-}
-
-/// Send one request and its answer, and return what follows.
-priv fn round_trip(mut s: storage.Storage, mut files: storage.ObjectMap, effects: Vec<storage.Effect>) -> Vec<storage.Effect> fails { std.NotFound } {
-    let (id, op) = sent(effects)?
-    s.step(0, .Completed { id, reply: files.apply(op) })
-}
-
 /// Restore the actor at `epoch` from the store as it is, and return what serving it begins with: the
 /// upload of the new epoch's snapshot, still on its way.
 priv fn take_over(mut s: storage.Storage, mut files: storage.ObjectMap, epoch: u64) -> Vec<storage.Effect> fails { std.NotFound } {
@@ -122,10 +110,6 @@ priv fn take_over(mut s: storage.Storage, mut files: storage.ObjectMap, epoch: u
         effects = round_trip(mut s, mut files, effects)?
         continue()
     }
-}
-
-priv fn change(txid: u64) -> storage.Event {
-    .Committed { frame: storage.Frame { actor: "acct-0", epoch: 1, min_txid: txid, max_txid: txid, ops: [] } }
 }
 
 test "a restored change can still vanish until the new owner has stored its own snapshot" {
@@ -143,7 +127,7 @@ test "a restored change can still vanish until the new owner has stored its own 
     let three = storage.Storage.new(.{})
     let upload = take_over(mut three, mut files, 3)?
     assert Books.from_frames(restorable_frames(mut files, "acct-0")?).txid == 2
-    // It must not answer from it yet. This is what the cluster holds a lease check for.
+    // It must not answer from it yet, and execution holds the answer until this is stored.
     assert !three.is_durable("acct-0", 3, 2)
     let without = files.clone()
     assert without.apply(late_snapshot) == .Stored

@@ -79,7 +79,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     say("temperd-blood storm: ${t.seeds} clusters (seeds $first to ${first + seeds - 1}), $steps steps of faults each, then settling")
     say("")
     say("steps ${t.steps}   simulated ${t.sim_ms / 1_000} s   SQLite commits ${t.commits}   requests acknowledged ${t.acked}")
-    say("crashes ${t.crashes}   pauses ${t.pauses}   failovers ${t.failovers}   restores ${t.restores}   unknown store outcomes ${t.unknowns}   timers fired ${t.timers_fired}")
+    say("crashes ${t.crashes}   pauses ${t.pauses}   failovers ${t.failovers}   restores ${t.restores}   unknown store outcomes ${t.unknowns}   timers fired ${t.timers_fired}   transfers ${t.transfers}")
     say("violations ${t.violations}")
     for r in in_turn { if r.violation is .Some(why) { say("  seed ${r.seed}: $why") } }
     say("")
