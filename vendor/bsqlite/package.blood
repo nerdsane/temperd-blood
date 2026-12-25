@@ -1,0 +1,6 @@
+/// Pure Blood SQLite 3 reader, transaction engine and WAL writer.
+Package {
+    name: "bsqlite"
+    src: "."
+    caps: [.Clock, .Fs, .Stdio]
+}

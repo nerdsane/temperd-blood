@@ -1,0 +1,10 @@
+Workspace {
+    members: [
+        "vendor/verify"
+        "vendor/bsqlite"
+        "pkg/ownership"
+        "pkg/storage"
+        "pkg/execution"
+        "pkg/dst"
+    ]
+}

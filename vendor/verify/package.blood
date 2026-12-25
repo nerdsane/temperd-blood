@@ -1,0 +1,8 @@
+/// `verify`: model checking, linearizability, conformance, and simulation testing.
+Package {
+    name: "verify"
+    caps: []
+    batches: [
+        Batch { name: "verify", marks: [.Leaf], include: ["vendor/verify/*.blood"] }
+    ]
+}

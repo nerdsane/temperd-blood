@@ -1,0 +1,7 @@
+namespace storage
+
+pub fn version() -> u32 { 1u32 }
+
+test "storage stub" {
+    assert version() == 1u32
+}

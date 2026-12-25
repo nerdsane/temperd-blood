@@ -1,0 +1,11 @@
+Package {
+    name: "storage"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+    ]
+    test_deps: [Dep { name: "verify" }]
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Clock, .Fs, .Stdio]
+}

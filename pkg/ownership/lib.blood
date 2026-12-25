@@ -1,0 +1,7 @@
+namespace ownership
+
+pub fn version() -> u32 { 1u32 }
+
+test "ownership stub" {
+    assert version() == 1u32
+}

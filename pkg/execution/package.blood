@@ -1,0 +1,9 @@
+Package {
+    name: "execution"
+    version: "0.1.0"
+    src: "."
+    deps: []
+    test_deps: [Dep { name: "verify" }]
+    caps: []
+    test_caps: []
+}

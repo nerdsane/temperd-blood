@@ -1,0 +1,6 @@
+.blood/
+*.wasm
+*.o
+*.a
+*.dylib
+.DS_Store

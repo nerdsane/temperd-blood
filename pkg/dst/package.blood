@@ -1,0 +1,13 @@
+Package {
+    name: "dst"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "ownership", caps: [] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "execution", caps: [] }
+        Dep { name: "verify", caps: [] }
+    ]
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Clock, .Fs, .Stdio, .Scheduler]
+}
