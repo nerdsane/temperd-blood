@@ -1,0 +1,67 @@
+namespace dst
+
+// Many clusters, one after another or all at once in one process.
+//
+// Each cluster has its own file system in memory and its own SQLite databases on it. `bsqlite` keeps
+// no state outside its connections, so clusters on different threads cannot touch one another, and
+// a seed gives the same trace either way.
+
+/// The same storm for `count` seeds from `first`.
+pub fn plans(first: u64, count: u64, steps: u64) -> Vec<Plan> {
+    [Plan { seed, steps } for seed in first..first + count]
+}
+
+/// Run one cluster in a file system of its own.
+pub fn run_alone(plan: Plan) -> Report {
+    provide { std.sys.MemFs } { run(plan) }
+}
+
+pub fn run_in_turn(plans: Vec<Plan>) -> Vec<Report> {
+    [run_alone(plan) for plan in plans]
+}
+
+/// Run the clusters on every thread `Tasks` has. The reports come back in the order of `plans`.
+pub fn run_at_once(plans: Vec<Plan>) -> Vec<Report> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(plans, 1) { plan => run_alone(plan) }
+}
+
+/// The sum of many reports.
+@derive(Eq, Show)
+pub struct Totals {
+    pub seeds: u64 = 0,
+    pub steps: u64 = 0,
+    pub sim_ms: u64 = 0,
+    pub commits: u64 = 0,
+    pub acked: u64 = 0,
+    pub crashes: u64 = 0,
+    pub pauses: u64 = 0,
+    pub failovers: u64 = 0,
+    pub restores: u64 = 0,
+    pub unknowns: u64 = 0,
+    pub timers_fired: u64 = 0,
+    pub violations: u64 = 0,
+    /// FNV-1a over every run's trace, in order.
+    pub trace: u64 = std.hash.FNV_BASIS,
+}
+
+pub fn Totals.of(reports: Vec<Report>) -> Totals {
+    let t = Totals {}
+    let line = std.bytes.Bytes.new()
+    for r in reports {
+        t.seeds += 1
+        t.steps += r.steps
+        t.sim_ms += r.sim_ms
+        t.commits += r.commits
+        t.acked += r.acked
+        t.crashes += r.crashes
+        t.pauses += r.pauses
+        t.failovers += r.failovers
+        t.restores += r.restores
+        t.unknowns += r.unknowns
+        t.timers_fired += r.timers_fired
+        if r.violation.is_some() { t.violations += 1 }
+        line.push_u64_le(r.trace)
+    }
+    t.trace = std.hash.fnv1a(line.view_of())
+    t
+}

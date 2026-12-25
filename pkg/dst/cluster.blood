@@ -1,0 +1,1082 @@
+/// A whole cluster in one thread: nodes that run the real ownership, storage, execution and timer
+/// cores over real SQLite files, a shared object store, a client, and every fault between them.
+///
+/// Nothing here reads a clock or a random device. One seed gives one order of events, so a run that
+/// breaks a rule can be run again and breaks it at the same step.
+namespace dst
+
+/// Where simulated time starts, in milliseconds since 1970. Late enough that no clock is near zero.
+priv const EPOCH_MS: u64 = 1_800_000_000_000
+
+/// Lease times a storm can outlast. Two node clocks never differ by more than `skew_ms`.
+priv const TIMING: ownership.Timing = ownership.Timing {
+    lease_ms: 2_000,
+    renew_before_ms: 1_300,
+    request_ms: 300,
+    retry_ms: 50,
+    skew_ms: 150,
+}
+
+/// Steps the cluster may take to settle after the faults stop.
+priv const SETTLE_STEPS: u64 = 40_000
+
+/// How long the client waits for an answer before it asks again.
+priv const CLIENT_PATIENCE_MS: u64 = 900
+
+/// A deliberate bug in the driver, to show that the audit notices it.
+@derive(Copy, Eq, Hash, Show)
+pub enum Plant {
+    None,
+    /// Say a change is stored as soon as it is committed locally.
+    AckBeforeStored,
+    /// Let one node's clock run further off than `skew_ms`.
+    ClockBeyondSkew,
+    /// Commit a paid credit and forget to clear its timer.
+    TimerNotCleared,
+    /// Go by the last grant heard of, and never ask whether the lease still runs.
+    StaleAuthority,
+}
+
+/// One run: everything it does follows from these.
+@derive(Copy, Eq, Show)
+pub struct Plan {
+    pub seed: u64,
+    /// Events with faults on. The cluster then settles, and those steps are counted too.
+    pub steps: u64,
+    pub nodes: u64 = 3,
+    pub actors: u64 = 4,
+    pub plant: Plant = .None,
+}
+
+/// What a run did.
+@derive(Eq, Show)
+pub struct Report {
+    pub seed: u64,
+    /// Events handled, settling included.
+    pub steps: u64 = 0,
+    /// Simulated time that passed.
+    pub sim_ms: u64 = 0,
+    /// FNV-1a over every event, every commit, every final SQLite row, and every effect of the
+    /// ownership, execution and timer cores.
+    pub trace: u64 = 0,
+    /// Transactions committed to SQLite.
+    pub commits: u64 = 0,
+    /// Requests the client heard were done.
+    pub acked: u64 = 0,
+    pub crashes: u64 = 0,
+    pub pauses: u64 = 0,
+    /// Grants of an actor whose last owner had not given it back.
+    pub failovers: u64 = 0,
+    /// Restores that replayed change files.
+    pub restores: u64 = 0,
+    /// Store requests whose sender never learned the outcome.
+    pub unknowns: u64 = 0,
+    /// Scheduled credits that were paid.
+    pub timers_fired: u64 = 0,
+    /// The first broken rule, with the step that broke it.
+    pub violation: Option<str> = .None,
+}
+
+// ---- Choices ----
+
+/// SplitMix64. Each kind of choice has its own stream, so a change to one moves no other.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.new(seed: u64, stream: str) -> Dice {
+    let d = Dice { state: std.hash.fnv1a(std.bytes.of_str(stream)) ^ seed * 0x9E37_79B9_7F4A_7C15 }
+    let _ = d.next()
+    d
+}
+
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.state += 0x9E37_79B9_7F4A_7C15
+    let z = d.state
+    z = (z ^ z >> 30) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ z >> 27) * 0x94D0_49BB_1331_11EB
+    z ^ z >> 31
+}
+
+/// A number from `lo` to `hi`, both included.
+priv fn Dice.span(mut d: Dice, lo: u64, hi: u64) -> u64 { lo + d.next() % (hi - lo + 1) }
+
+priv fn Dice.permille(mut d: Dice, rate: u64) -> bool { d.next() % 1_000 < rate }
+
+/// How bad this run's faults are, in chances out of a thousand unless it says otherwise.
+@derive(Copy)
+priv struct Weather {
+    /// A request or its answer is lost.
+    loss: u64,
+    /// A message takes seconds, so it can land after its sender gave up or was replaced.
+    slow: u64,
+    /// A commit fails on its node's disk.
+    disk: u64,
+    /// A timer's firing fails.
+    trip: u64,
+    /// The mean time between node faults.
+    fault_every_ms: u64,
+}
+
+priv fn Weather.draw(seed: u64) -> Weather {
+    let d = Dice.new(seed, "weather")
+    Weather {
+        loss: d.span(10, 80),
+        slow: d.span(5, 60),
+        disk: d.span(0, 40),
+        trip: d.span(0, 300),
+        fault_every_ms: d.span(700, 2_500),
+    }
+}
+
+// ---- What moves between machines ----
+
+priv enum Packet {
+    ToBucket { from: Process, request: Request },
+    /// An answer, for the run of the node that asked.
+    Answer { to: Process, event: NodeEvent },
+    /// A message or a wake, for whichever run of the node is up.
+    Arrive { node: u64, event: NodeEvent },
+}
+
+priv struct InFlight { due_ms: u64, seq: u64, packet: Packet }
+
+@derive(Copy)
+priv enum OpState {
+    /// Send it, for the first time or again, at `at_ms`, to `node` if someone said where the actor is.
+    Send { at_ms: u64, node: Option<u64> },
+    Done,
+}
+
+/// One request and how far the client has got with it.
+priv struct Wanted { op: Op, state: OpState }
+
+/// One message id. A node must answer it at most once.
+@derive(Copy)
+priv struct Attempt { op: u64, answered: bool }
+
+// ---- Nodes ----
+
+@derive(Copy)
+priv enum Leaving {
+    No,
+    /// Waiting for the store to hold every change file.
+    Storing { work: u64 },
+    /// The database is closed and the lease is on its way back.
+    Releasing { work: u64 },
+}
+
+/// What a node's driver remembers about one actor, between one core's effect and another's answer.
+priv struct Desk {
+    /// The activation storage holds, or 0.
+    epoch: u64,
+    loading: Option<u64>,
+    leaving: Leaving,
+    run: Option<OpenRun>,
+    /// The transaction the restore ended at. It is durable once this epoch's own snapshot is.
+    base_txid: u64,
+    /// An ownership check that waits for the base to be durable.
+    check: Option<u64>,
+}
+
+priv fn Desk.new() -> Desk {
+    Desk { epoch: 0, loading: .None, leaving: .No, run: .None, base_txid: 0, check: .None }
+}
+
+priv struct Node {
+    boot: u64,
+    up: bool,
+    /// How far this node's clock is ahead of the slowest a clock may be.
+    skew_ms: u64,
+    /// The process does nothing until then, though its clock goes on.
+    paused_until: u64,
+    revive_at: u64,
+    ticked_at: u64,
+    own: ownership.Ownership,
+    store: storage.Storage,
+    exec: execution.Execution,
+    timers: execution.Timers,
+    desks: Vec<Desk>,
+}
+
+/// An actor's open database on one node.
+priv linear struct OpenDb { priv node: u64, priv actor: u64, priv db: storage.ActorDb }
+
+priv linear struct Cluster {
+    plan: Plan,
+    weather: Weather,
+    now: u64,
+    step: u64,
+    /// Faults happen and the client asks for new things.
+    stormy: bool,
+    net: Dice,
+    faults: Dice,
+    work: Dice,
+    bucket: Bucket,
+    flying: Vec<InFlight>,
+    next_seq: u64,
+    nodes: Vec<Node>,
+    dbs: Vec<OpenDb>,
+    names: Vec<str>,
+    ids: Vec<ownership.ActorId>,
+    /// The process that last won each actor and has not given it back.
+    owners: Vec<Option<Process>>,
+    // The client.
+    ops: Vec<Wanted>,
+    /// Requests without a final answer, by index.
+    waiting: Vec<u64>,
+    attempts: Vec<Attempt>,
+    next_op_at: u64,
+    next_fault_at: u64,
+    // The audit.
+    books: Vec<Books>,
+    told: Vec<Told>,
+    trace: std.hash.Fnv64,
+    line: std.bytes.Bytes,
+    report: Report,
+}
+
+priv fn Node.cold(boot: u64, node: u64, actors: u64) -> Node fails { ownership.BadTiming } {
+    Node {
+        boot,
+        up: true,
+        skew_ms: 0,
+        paused_until: 0,
+        revive_at: 0,
+        ticked_at: 0,
+        own: ownership.Ownership.new(ownership.NodeId { node, boot }, TIMING)?,
+        store: storage.Storage.new(.{ request_ms: 300, retry_base_ms: 40, retry_max_ms: 400, largest_object_bytes: 65_536, snapshot_every: 5 }),
+        exec: execution.Execution.new(.{ mailbox_limit: 8, actor_limit: 16, idle_ms: 700, check_retry_ms: 40 }),
+        timers: execution.Timers.new(
+            .{
+                scan_ms: 1_500,
+                scanner_renew_ms: 1_000,
+                scanner_expiry_ms: 3_000,
+                wake_limit: 8,
+                rewake_ms: 1_500,
+                rewake_cap_ms: 6_000,
+                request_ms: 300,
+                entry_retry_ms: 50,
+                entry_limit_ms: 1_500,
+            },
+            node * 1_000_000 + boot,
+        ),
+        desks: [Desk.new() for _ in 0..actors],
+    }
+}
+
+priv fn Cluster.new(plan: Plan) -> Cluster needs { std.sys.Fs } fails { ownership.BadTiming, ownership.BadActorId, std.sys.IoError } {
+    let nodes: Vec<Node> = []
+    for n in 0..plan.nodes {
+        nodes.push(Node.cold(1, n, plan.actors)?)
+        std.sys.Fs.make_dir_all("/n$n")?
+    }
+    std.sys.Fs.make_dir_all("/audit")?
+    let names = ["acct-$a" for a in 0..plan.actors]
+    let ids: Vec<ownership.ActorId> = []
+    for name in names { ids.push(ownership.ActorId.new(name)?) }
+    let work = Dice.new(plan.seed, "work")
+    let start = EPOCH_MS + work.span(0, 59_999)
+    Cluster {
+        plan,
+        weather: Weather.draw(plan.seed),
+        now: start,
+        step: 0,
+        stormy: true,
+        net: Dice.new(plan.seed, "net"),
+        faults: Dice.new(plan.seed, "faults"),
+        work,
+        bucket: Bucket.new(),
+        flying: [],
+        next_seq: 0,
+        nodes,
+        dbs: Vec.new_linear<OpenDb>(),
+        names,
+        ids,
+        owners: [.None for _ in 0..plan.actors],
+        ops: [],
+        waiting: [],
+        attempts: [],
+        next_op_at: start + 50,
+        next_fault_at: start + 1_000,
+        books: [Books { txid: 0, rows: Map.new() } for _ in 0..plan.actors],
+        told: [Told.new() for _ in 0..plan.actors],
+        trace: std.hash.Fnv64.new(),
+        line: std.bytes.Bytes.new(),
+        report: Report { seed: plan.seed },
+    }
+}
+
+priv fn Cluster.close(move c: Cluster) -> Report needs { std.sys.Fs } {
+    let Cluster { dbs, report, .. } = move c
+    Vec.drain_with(move dbs) { move x => OpenDb.close(move x) }
+    report
+}
+
+priv fn OpenDb.close(move x: OpenDb) needs { std.sys.Fs } {
+    let OpenDb { db, .. } = move x
+    storage.ActorDb.close(move db)
+}
+
+priv fn Cluster.local(c: Cluster, n: u64) -> u64 { c.now + c.nodes[n].skew_ms }
+
+priv fn Cluster.process(c: Cluster, n: u64) -> Process { Process { node: n, boot: c.nodes[n].boot } }
+
+priv fn Cluster.actor(c: Cluster, name: str) -> u64 { c.names.find_index({ x => x == name }) ?? 0 }
+
+priv fn Cluster.db(c: Cluster, n: u64, a: u64) -> Option<u64> {
+    c.dbs.find_index { x => x.node == n && x.actor == a }
+}
+
+/// Record a broken rule. The first one ends the run.
+priv fn Cluster.broken(mut c: Cluster, why: str) {
+    if c.report.violation.is_none() { c.report.violation = .Some("step ${c.step}: $why") }
+}
+
+// ---- The trace. One line a step, hashed when the step ends. ----
+
+priv fn Cluster.note(mut c: Cluster, tag: u8, x: u64, y: u64) {
+    c.line.push_byte(tag)
+    c.line.push_u64_le(x)
+    c.line.push_u64_le(y)
+}
+
+priv fn Cluster.end_line(mut c: Cluster) {
+    c.trace.update(c.line.view_of())
+    c.line.clear()
+}
+
+// ---- The network ----
+
+priv fn Cluster.latency(mut c: Cluster) -> u64 {
+    if c.stormy && c.net.permille(c.weather.slow) { c.net.span(200, 3_000) } else { c.net.span(1, 25) }
+}
+
+priv fn Cluster.fly(mut c: Cluster, delay_ms: u64, move packet: Packet) {
+    let seq = c.next_seq
+    c.next_seq += 1
+    c.flying.push(InFlight { due_ms: c.now + delay_ms, seq, packet })
+}
+
+/// Tell a sender that nobody knows, or tell it nothing and let its own time-out say so.
+priv fn Cluster.unknown(mut c: Cluster, to: Process, request: Request) {
+    c.report.unknowns += 1
+    if c.net.permille(500) { return }
+    if request.unknown() is .Some(event) {
+        let delay = c.latency()
+        c.fly(delay, .Answer { to, event })
+    }
+}
+
+priv fn Cluster.ask_bucket(mut c: Cluster, n: u64, move request: Request) {
+    let from = c.process(n)
+    if c.stormy && c.net.permille(c.weather.loss) {
+        c.unknown(from, request)
+        return
+    }
+    let delay = c.latency()
+    c.fly(delay, .ToBucket { from, request })
+}
+
+/// A request reaches the object store. From here it has happened, whatever its sender hears.
+priv fn Cluster.at_bucket(mut c: Cluster, from: Process, move request: Request) {
+    let answer = c.bucket.serve(request)
+    if request is .File { id, op } && op is .PutAbsent { .. } && answer is .Some(.Store(.Completed { reply: .Stored, .. })) {
+        let a = c.actor(id.actor)
+        c.reread(a)
+    }
+    if c.stormy && c.net.permille(c.weather.loss) {
+        c.unknown(from, request)
+        return
+    }
+    if move answer is .Some(event) {
+        let delay = c.latency()
+        c.fly(delay, .Answer { to: from, event })
+    }
+}
+
+// ---- Driving one node ----
+
+/// Whether this node may act for the actor at `epoch` right now. It asks the lease and the clock at
+/// this moment. If the answer is no, the ownership core is told the time so that it says so too.
+priv fn Cluster.owns(mut c: Cluster, n: u64, a: u64, epoch: u64, mut todo: std.VecDeque<NodeEvent>) -> bool {
+    if c.plan.plant == .StaleAuthority && c.nodes[n].desks[a].epoch == epoch { return true }
+    let now = c.local(n)
+    if c.nodes[n].own.authority(c.ids[a], now) == .Some(ownership.Epoch { n: epoch }) { return true }
+    todo.push_back(.Own(.Timer))
+    false
+}
+
+/// Give a node one event, and do everything that follows from it on that node.
+priv fn Cluster.feed(mut c: Cluster, n: u64, move event: NodeEvent) needs { std.sys.Fs } {
+    let todo = std.VecDeque.new<NodeEvent>()
+    todo.push_back(event)
+    while todo.pop_front() is .Some(next) {
+        if c.report.violation.is_some() { return }
+        let now = c.local(n)
+        match move next {
+            .Own { event: e } => {
+                let effects = ownership.step(mut c.nodes[n].own, now, e)
+                if c.nodes[n].own.validate() is .Some(why) { c.broken("ownership on node $n: $why") }
+                for effect in move effects { c.own_effect(n, move effect, mut todo) }
+            },
+            .Store { event: e } => c.store_step(n, move e, mut todo),
+            .Core { input } => {
+                let outputs = execution.step_both(mut c.nodes[n].exec, mut c.nodes[n].timers, now, move input)
+                for output in move outputs {
+                    c.note('e', n, output.hash())
+                    match move output {
+                        .Exec { effect } => c.exec_effect(n, move effect, mut todo),
+                        .Timer { effect } => c.timer_effect(n, move effect),
+                    }
+                }
+            },
+            .HandlerDone { actor: a, work } => {
+                let result: Option<execution.RunResult> = if c.nodes[n].desks[a].run is .Some(run) && run.work == work {
+                    .Some(run.result.clone())
+                } else {
+                    .None
+                }
+                if move result is .Some(r) {
+                    todo.push_back(.Core(.Exec(.Returned { actor: c.names[a].clone(), work, result: r })))
+                }
+            },
+        }
+    }
+}
+
+priv fn Cluster.own_effect(mut c: Cluster, n: u64, move effect: ownership.Effect, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    c.note('o', n, effect.hash())
+    match move effect {
+        .Store { id, op } => c.ask_bucket(n, .Lease { id, op }),
+        .Acquired { actor, epoch, .. } => {
+            let a = c.actor(actor.name())
+            if c.owners[a].is_some() { c.report.failovers += 1 }
+            c.owners[a] = .Some(c.process(n))
+            c.nodes[n].desks[a].epoch = epoch.n
+            todo.push_back(.Store(.Activate { actor: c.names[a].clone(), epoch: epoch.n }))
+        },
+        .Renewed { .. } => {},
+        .Denied { actor, why } => {
+            let a = c.actor(actor.name())
+            let reason: execution.RefuseReason = match why {
+                .HeldBy { holder, .. } => .Moved { node: holder.node },
+                .Unavailable | .Releasing | .Cancelled | .EpochExhausted => .LoadFailed { error: "$why" },
+            }
+            if c.nodes[n].desks[a].loading.take() is .Some(work) {
+                todo.push_back(.Core(.Exec(.LoadFailed { actor: c.names[a].clone(), work, reason })))
+            }
+        },
+        .Fenced { actor, epoch, why } => {
+            let a = c.actor(actor.name())
+            // The driver's own release fences too, and that one is no loss.
+            if why != .Released { c.lose(n, a, epoch.n, mut todo) }
+        },
+        .Released { actor, outcome, .. } => {
+            let a = c.actor(actor.name())
+            if outcome == .Stored && c.owners[a] == .Some(c.process(n)) { c.owners[a] = .None }
+            c.left(n, a, mut todo)
+        },
+    }
+}
+
+/// This node is no longer the owner. Everything it holds for the actor goes, unanswered.
+priv fn Cluster.lose(mut c: Cluster, n: u64, a: u64, epoch: u64, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    let actor: str = c.names[a].clone()
+    if c.nodes[n].desks[a].leaving is .Releasing { .. } {
+        // Its state is stored and its database is closed, so the unload is done all the same.
+        c.left(n, a, mut todo)
+        return
+    }
+    if c.nodes[n].desks[a].epoch != epoch { return }
+    c.close_db(n, a)
+    let desk = std.mem.replace(mut c.nodes[n].desks[a], Desk.new())
+    todo.push_back(.Store(.Release { actor: actor.clone(), epoch }))
+    if desk.loading is .Some(work) {
+        todo.push_back(.Core(.Exec(.LoadFailed { actor, work, reason: .Fenced })))
+    } else {
+        todo.push_back(.Core(.Exec(.LeaseLost { actor, epoch })))
+    }
+}
+
+/// The lease is given back, or was lost on the way: either way the unload has ended.
+priv fn Cluster.left(mut c: Cluster, n: u64, a: u64, mut todo: std.VecDeque<NodeEvent>) {
+    let .Releasing { work } = c.nodes[n].desks[a].leaving else { return }
+    c.nodes[n].desks[a].leaving = .No
+    todo.push_back(.Core(.Exec(.Unloaded { actor: c.names[a].clone(), work })))
+}
+
+priv fn Cluster.close_db(mut c: Cluster, n: u64, a: u64) needs { std.sys.Fs } {
+    let .Some(i) = c.db(n, a) else { return }
+    if c.dbs.try_remove(i) is .Some(x) { OpenDb.close(move x) }
+}
+
+// ---- Storage ----
+
+priv fn Cluster.store_step(mut c: Cluster, n: u64, move event: storage.Event, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    let now = c.local(n)
+    for effect in move c.nodes[n].store.step(now, move event) {
+        match move effect {
+            .Send { id, op } => c.ask_bucket(n, .File { id, op }),
+            .Install { actor, epoch, frames } => {
+                let a = c.actor(actor)
+                if c.nodes[n].desks[a].epoch != epoch { continue }
+                let base = c.install(n, a, epoch, frames) catch { e => { c.broken("restore on node $n: $e"); return } }
+                todo.push_back(.Store(.Installed { actor, epoch, base }))
+            },
+            .Restored { actor, epoch, txid } => {
+                let a = c.actor(actor)
+                let .Some(work) = c.nodes[n].desks[a].loading.take() else { continue }
+                let timers = c.saved_timers(n, a) catch {
+                    BadAccount { .. } => { c.broken("the restored timer table is unreadable"); return },
+                    e => { c.broken("reading timers on node $n: $e"); return },
+                }
+                todo.push_back(.Core(.Exec(.Loaded { actor, work, epoch, seq: txid, timers })))
+            },
+            .Durable { actor, epoch, txid } => {
+                let a = c.actor(actor)
+                c.note('d', epoch, txid)
+                todo.push_back(.Core(.Exec(.FrameDurable { actor, epoch, seq: txid })))
+                if c.base_is_durable(n, a) && c.nodes[n].desks[a].check.take() is .Some(check) {
+                    c.answer_check(n, a, epoch, check, mut todo)
+                }
+            },
+            .Refused { actor, epoch, reason } => {
+                // An answer that crossed with a fence may be refused. Anything else is misuse.
+                if c.nodes[n].desks[c.actor(actor)].epoch == epoch { c.broken("storage on node $n refused: $reason") }
+            },
+            .Failed { reason, .. } => c.broken("storage on node $n gave up: $reason"),
+        }
+    }
+    // A snapshot of what was already durable is stored without a `Durable`, so an unload that waits
+    // for it has to ask after every step.
+    for a in 0..c.names.len() { c.try_leave(n, a, mut todo) }
+}
+
+/// Rebuild the actor's SQLite file from the store, whatever an earlier turn left there.
+priv fn Cluster.install(mut c: Cluster, n: u64, a: u64, epoch: u64, frames: Vec<storage.Frame>) -> Option<storage.Frame> needs { std.sys.Fs } fails { storage.DbError } {
+    c.close_db(n, a)
+    if !frames.is_empty() { c.report.restores += 1 }
+    let db = storage.ActorDb.recover(db_path(n, a), c.names[a], epoch, frames)?
+    errdefer storage.ActorDb.close(move db)
+    let base = db.snapshot()?
+    c.nodes[n].desks[a].base_txid = db.txid()
+    c.dbs.push_linear(OpenDb { node: n, actor: a, db })
+    base
+}
+
+priv fn db_path(n: u64, a: u64) -> str { "/n$n/a$a.db" }
+
+priv fn Cluster.saved_timers(mut c: Cluster, n: u64, a: u64) -> execution.TimerChange needs { std.sys.Fs } fails { storage.DbError, BadAccount } {
+    let .Some(i) = c.db(n, a) else { fail BadAccount {} }
+    load_table(mut c.dbs[i].db)?.change()
+}
+
+/// Whether this epoch's own folder holds what the restore found. Until it does, a late snapshot
+/// from an owner in between could still hide the newest of it from the next restore.
+priv fn Cluster.base_is_durable(c: Cluster, n: u64, a: u64) -> bool {
+    let desk = c.nodes[n].desks[a]
+    c.nodes[n].store.is_durable(c.names[a], desk.epoch, desk.base_txid)
+}
+
+// ---- Execution ----
+
+priv fn Cluster.exec_effect(mut c: Cluster, n: u64, move effect: execution.ExecEffect, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    match move effect {
+        .Load { actor, work } => {
+            let a = c.actor(actor)
+            c.nodes[n].desks[a].loading = .Some(work)
+            todo.push_back(.Own(.Acquire { actor: c.ids[a].clone() }))
+        },
+        .Start { actor, epoch, work, run } => {
+            let a = c.actor(actor)
+            if !c.owns(n, a, epoch, mut todo) { return }
+            let trip = c.stormy && c.faults.permille(c.weather.trip)
+            let now = c.local(n)
+            let .Some(i) = c.db(n, a) else { c.broken("a handler began with no database"); return }
+            let open = handle(mut c.dbs[i].db, now, work, run, trip) catch {
+                BadAccount { .. } => { c.broken("a handler could not read its account"); return },
+                e => { c.broken("a handler on node $n: $e"); return },
+            }
+            c.nodes[n].desks[a].run = .Some(open)
+            // Some handlers take a while, and the world goes on around them.
+            if c.work.permille(300) {
+                let delay = c.work.span(1, 60)
+                c.fly(delay, .Answer { to: c.process(n), event: .HandlerDone { actor: a, work } })
+            } else {
+                todo.push_back(.HandlerDone { actor: a, work })
+            }
+        },
+        .Commit { actor, epoch, work, edit } => {
+            let a = c.actor(actor)
+            if c.owns(n, a, epoch, mut todo) { c.commit(n, a, epoch, work, edit, mut todo) }
+        },
+        .Rollback { actor, work } => {
+            c.nodes[n].desks[c.actor(actor)].run = .None
+            todo.push_back(.Core(.Exec(.RolledBack { actor, work })))
+        },
+        .Persist { actor, epoch, seq } => {
+            // The frame is already on its way. `Durable` answers this, unless it came first.
+            if c.plan.plant == .AckBeforeStored || c.nodes[n].store.is_durable(actor, epoch, seq) {
+                todo.push_back(.Core(.Exec(.FrameDurable { actor, epoch, seq })))
+            }
+        },
+        .CheckLease { actor, epoch, check } => {
+            let a = c.actor(actor)
+            if c.nodes[n].desks[a].epoch != epoch { return }
+            if c.base_is_durable(n, a) || c.plan.plant == .AckBeforeStored {
+                c.answer_check(n, a, epoch, check, mut todo)
+            } else {
+                c.nodes[n].desks[a].check = .Some(check)
+            }
+        },
+        .Reply { message, outcome } => c.on_reply(n, message, outcome),
+        .Refuse { message, reason } => c.on_refuse(message, reason),
+        .Send { from, message } => c.on_receipt(from, message.body),
+        .Unload { actor, work, .. } => {
+            let a = c.actor(actor)
+            c.nodes[n].desks[a].leaving = .Storing { work }
+            c.try_leave(n, a, mut todo)
+        },
+        .Abort { actor, work } => {
+            let a = c.actor(actor)
+            if c.nodes[n].desks[a].run is .Some(run) && run.work == work { c.nodes[n].desks[a].run = .None }
+            todo.push_back(.Core(.Exec(.Aborted { actor, work })))
+        },
+        // `step_both` keeps these between the two cores.
+        .PlanEntry { .. } | .TimersLoaded { .. } | .TimersCommitted { .. } | .TimersObserved { .. }
+        | .EntryAbandoned { .. } | .TimersUnloaded { .. } | .RetireEntries { .. } | .WakeRefused { .. } => {
+            c.broken("an effect between the cores came out")
+        },
+    }
+}
+
+/// The second half of the reply gate. The changes are stored, so an owner now was the owner when
+/// they were stored, and the next owner will read them.
+priv fn Cluster.answer_check(mut c: Cluster, n: u64, a: u64, epoch: u64, check: u64, mut todo: std.VecDeque<NodeEvent>) {
+    let verdict: execution.LeaseVerdict = if c.stormy && c.faults.permille(c.weather.loss) {
+        .Unknown
+    } else if c.owns(n, a, epoch, mut todo) {
+        .Current
+    } else {
+        .Lost
+    }
+    todo.push_back(.Core(.Exec(.LeaseChecked { actor: c.names[a].clone(), epoch, check, verdict })))
+}
+
+/// Commit the open run to SQLite and hand its change file to storage.
+priv fn Cluster.commit(mut c: Cluster, n: u64, a: u64, epoch: u64, work: u64, edit: execution.EntryEdit, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    let actor: str = c.names[a].clone()
+    let .Some(run) = c.nodes[n].desks[a].run.take() else { c.broken("a commit with no open run"); return }
+    if run.work != work { c.broken("a commit of another run"); return }
+    if c.stormy && c.faults.permille(c.weather.disk) {
+        // The disk failed. Only a fresh look at the file says where it is, so open it again.
+        let same = c.reopen(n, a) catch { e => { c.broken("reopen on node $n: $e"); return } }
+        if !same { c.broken("a failed commit moved the database") }
+        todo.push_back(.Core(.Exec(.CommitFailed { actor, work, error: "disk error" })))
+        return
+    }
+    let batch = run.into_batch(edit)
+    if c.plan.plant == .TimerNotCleared && batch.any({ op => op is .Delete { .. } }) {
+        batch.retain { op => !(op is .Put { key, .. } && key == "timers") }
+    }
+    let .Some(i) = c.db(n, a) else { c.broken("a commit with no database"); return }
+    if batch.is_empty() {
+        todo.push_back(.Core(.Exec(.Committed { actor, work, seq: c.dbs[i].db.txid() })))
+        return
+    }
+    let frame = c.dbs[i].db.apply(epoch, move batch) catch { e => { c.broken("commit on node $n: $e"); return } }
+    c.report.commits += 1
+    let seq = frame.max_txid
+    c.note('c', epoch, seq)
+    c.store_step(n, .Committed { frame }, mut todo)
+    if c.nodes[n].store.wants_snapshot(actor) {
+        let whole = c.dbs[i].db.snapshot() catch { e => { c.broken("snapshot on node $n: $e"); return } }
+        if move whole is .Some(f) { c.store_step(n, .Committed { frame: f }, mut todo) }
+    }
+    todo.push_back(.Core(.Exec(.Committed { actor, work, seq })))
+}
+
+/// Close the database and open the same file again. Says whether it is where it was.
+priv fn Cluster.reopen(mut c: Cluster, n: u64, a: u64) -> bool needs { std.sys.Fs } fails { storage.DbError } {
+    let .Some(i) = c.db(n, a) else { return false }
+    let before = c.dbs[i].db.txid()
+    c.close_db(n, a)
+    let db = storage.ActorDb.open(db_path(n, a))?
+    let after = db.txid()
+    c.dbs.push_linear(OpenDb { node: n, actor: a, db })
+    before == after
+}
+
+/// Finish an unload once the store holds everything: close the database, then give the lease back.
+priv fn Cluster.try_leave(mut c: Cluster, n: u64, a: u64, mut todo: std.VecDeque<NodeEvent>) needs { std.sys.Fs } {
+    let .Storing { work } = c.nodes[n].desks[a].leaving else { return }
+    let actor: str = c.names[a].clone()
+    if !c.nodes[n].store.may_release(actor) { return }
+    c.close_db(n, a)
+    let epoch = c.nodes[n].desks[a].epoch
+    c.nodes[n].desks[a] = Desk { leaving: .Releasing { work }, ..Desk.new() }
+    todo.push_back(.Store(.Release { actor, epoch }))
+    todo.push_back(.Own(.Release { actor: c.ids[a].clone() }))
+}
+
+priv fn Cluster.timer_effect(mut c: Cluster, n: u64, move effect: execution.TimerEffect) {
+    match move effect {
+        .PutEntry { request, key } => c.ask_bucket(n, .PutEntry { request, key }),
+        .DeleteEntry { key } => c.ask_bucket(n, .DeleteEntry { key }),
+        .ListEntries { request, after } => c.ask_bucket(n, .ListEntries { request, after }),
+        .ReadScanner { request } => c.ask_bucket(n, .ReadScanner { request }),
+        .WriteScanner { request, expect, record } => c.ask_bucket(n, .WriteScanner { request, expect, record }),
+        .Wake { actor, entry } => {
+            // To the owner the lease record names, or to any node.
+            let id = c.ids[c.actor(actor)].clone()
+            let node = c.bucket.holder(id, c.now) ?? c.net.span(0, c.plan.nodes - 1)
+            let delay = c.latency()
+            c.fly(delay, .Arrive { node, event: .Core(.Timer(.WakeArrived { actor, entry })) })
+        },
+        .Load { .. } | .Due { .. } | .Reconcile { .. } | .Cleanup { .. } | .Planned { .. }
+        | .EntryStored { .. } | .EntryFailed { .. } => c.broken("an effect between the cores came out"),
+    }
+}
+
+// ---- The client, and what it is told ----
+
+priv fn Cluster.new_op(mut c: Cluster) {
+    let kind: OpKind = match c.work.span(0, 9) {
+        0 | 1 | 2 | 3 => .Deposit,
+        4 | 5 | 6 => .Withdraw,
+        7 | 8 => .Schedule { delay_ms: c.work.span(20, 6_000) },
+        _ => .Balance,
+    }
+    let id = c.ops.len()
+    let op = Op { id, actor: c.work.span(0, c.plan.actors - 1), kind, amount: c.work.span(1, 100) }
+    c.ops.push(Wanted { op, state: .Send { at_ms: c.now, node: .None } })
+    c.waiting.push(id)
+    c.next_op_at = c.now + c.work.span(10, 220)
+}
+
+/// Send a request, for the first time or again.
+priv fn Cluster.send_op(mut c: Cluster, id: u64) {
+    let hint: Option<u64> = if c.ops[id].state is .Send { node, .. } { node } else { .None }
+    let node = hint ?? c.work.span(0, c.plan.nodes - 1)
+    let op = c.ops[id].op
+    c.attempts.push(Attempt { op: id, answered: false })
+    let message = execution.Message { id: c.attempts.len() - 1, body: op.encode() }
+    c.ops[id].state = .Send { at_ms: c.now + CLIENT_PATIENCE_MS, node: .None }
+    if c.stormy && c.net.permille(c.weather.loss) { return }
+    let delay = c.latency()
+    let event: NodeEvent = .Core(.Exec(.Deliver { actor: c.names[op.actor].clone(), message }))
+    c.fly(delay, .Arrive { node, event })
+}
+
+/// The request this message carried. Every message is answered at most once.
+priv fn Cluster.answered(mut c: Cluster, message: u64) -> u64 {
+    if c.attempts[message].answered { c.broken("message $message was answered twice") }
+    c.attempts[message].answered = true
+    c.attempts[message].op
+}
+
+priv fn Cluster.finish(mut c: Cluster, id: u64) {
+    c.ops[id].state = .Done
+    c.waiting.retain { i => i != id }
+}
+
+priv fn Cluster.ask_again(mut c: Cluster, id: u64, node: Option<u64>) {
+    if c.ops[id].state is .Done { return }
+    c.ops[id].state = .Send { at_ms: c.now + c.work.span(20, 200), node }
+}
+
+priv fn Cluster.on_reply(mut c: Cluster, n: u64, message: u64, outcome: execution.Outcome) {
+    let id = c.answered(message)
+    match outcome {
+        .Ok { reply } => {
+            let op = c.ops[id].op
+            let a = op.actor
+            let .Some(answer) = Answer.decode(reply) else { c.broken("a reply does not read back"); return }
+            if op.row() is .Some(row) { c.told[a].ops.insert(id, row) }
+            c.told[a].txid = std.num.max(c.told[a].txid, answer.txid)
+            // The reply leaves now, so a restore must already find what it says.
+            if c.told[a].lost(c.books[a]) is .Some(why) { c.broken("node $n answered too soon: $why") }
+            if answer.txid == c.books[a].txid && answer.balance != (c.books[a].number("bal") ?? 0) {
+                c.broken("node $n answered a balance of ${answer.balance} that the store does not hold")
+            }
+            // The answer may be lost on its way, and then the client asks again.
+            if !(c.stormy && c.net.permille(c.weather.loss)) && !(c.ops[id].state is .Done) {
+                c.report.acked += 1
+                c.finish(id)
+            }
+        },
+        .HandlerError { error } => if error == REFUSED { c.finish(id) } else { c.ask_again(id, .Some(n)) },
+        .Unknown => c.ask_again(id, .None),
+    }
+}
+
+priv fn Cluster.on_refuse(mut c: Cluster, message: u64, reason: execution.RefuseReason) {
+    let id = c.answered(message)
+    let node: Option<u64> = if reason is .Moved { node: at } { .Some(at) } else { .None }
+    c.ask_again(id, node)
+}
+
+/// A credit's receipt leaves its account.
+priv fn Cluster.on_receipt(mut c: Cluster, from: str, body: Vec<u8>) {
+    let a = c.actor(from)
+    let .Some(id) = number_in(body) else { c.broken("a receipt does not read back"); return }
+    if !c.told[a].credits.insert(id) { c.broken("credit $id was paid twice") }
+    if c.told[a].lost(c.books[a]) is .Some(why) { c.broken("a receipt left too soon: $why") }
+}
+
+// ---- The audit ----
+
+/// The store holds a new change file for this account, so look at it again as the next owner would.
+priv fn Cluster.reread(mut c: Cluster, a: u64) {
+    let frames = restorable_frames(mut c.bucket.files, c.names[a]) catch { BadAccount { .. } => { c.broken("account $a cannot be restored"); return } }
+    c.books[a] = Books.from_frames(frames)
+    if c.books[a].fault() is .Some(why) { c.broken("account $a: $why") }
+    if c.told[a].lost(c.books[a]) is .Some(why) { c.broken("account $a: $why") }
+}
+
+/// No two processes may hold authority over one actor, each by its own clock. A paused process
+/// counts: it could wake at any moment and act.
+priv fn Cluster.check_owners(mut c: Cluster) {
+    for a in 0..c.ids.len() {
+        let owner: Option<u64> = .None
+        for n in 0..c.nodes.len() {
+            if !c.nodes[n].up || c.nodes[n].own.authority(c.ids[a], c.local(n)).is_none() { continue }
+            if owner is .Some(other) { c.broken("nodes $other and $n both own account $a") }
+            owner = .Some(n)
+        }
+    }
+}
+
+// ---- Faults ----
+
+priv fn Cluster.crash(mut c: Cluster, n: u64) needs { std.sys.Fs } {
+    c.report.crashes += 1
+    for a in 0..c.names.len() { c.close_db(n, a) }
+    // Half the machines come back with an empty disk, and half with whatever they last held.
+    if c.faults.permille(500) {
+        try {
+            std.sys.Fs.remove_tree("/n$n")?
+            std.sys.Fs.make_dir_all("/n$n")?
+        } catch { e => c.broken("wiping node $n: $e") }
+    }
+    c.nodes[n].up = false
+    c.nodes[n].revive_at = c.now + c.faults.span(50, 4_000)
+}
+
+/// Start a node as a new process, which remembers nothing and says so with a higher boot number.
+priv fn Cluster.boot(mut c: Cluster, n: u64) needs { std.sys.Fs } {
+    let boot = c.nodes[n].boot + 1
+    let skew_ms = c.nodes[n].skew_ms
+    let fresh = Node.cold(boot, n, c.plan.actors) catch { e => { c.broken("booting node $n: $e"); return } }
+    c.nodes[n] = fresh
+    c.nodes[n].skew_ms = skew_ms
+    c.begin(n)
+}
+
+priv fn Cluster.begin(mut c: Cluster, n: u64) needs { std.sys.Fs } {
+    c.feed(n, .Core(.Exec(.LeaseReady)))
+    c.feed(n, .Core(.Timer(.LeaseReady)))
+}
+
+/// Something goes wrong with a node: it dies, it stops for a while, or its clock moves.
+priv fn Cluster.node_fault(mut c: Cluster) needs { std.sys.Fs } {
+    c.next_fault_at = c.now + c.faults.span(c.weather.fault_every_ms / 2, c.weather.fault_every_ms * 3 / 2)
+    let n = c.faults.span(0, c.plan.nodes - 1)
+    let kind = c.faults.span(0, 9)
+    c.note('f', n, kind)
+    if !c.nodes[n].up { return }
+    if kind < 5 {
+        c.crash(n)
+    } else if kind < 8 {
+        c.report.pauses += 1
+        c.nodes[n].paused_until = c.now + c.faults.span(100, 3_500)
+    } else {
+        c.nodes[n].skew_ms = c.faults.span(0, TIMING.skew_ms)
+    }
+}
+
+/// The faults stop: every node runs, and the network keeps its promises from here on.
+priv fn Cluster.calm(mut c: Cluster) {
+    c.stormy = false
+    for node in mut c.nodes {
+        node.paused_until = 0
+        node.revive_at = std.num.min(node.revive_at, c.now)
+    }
+}
+
+// ---- Time ----
+
+@derive(Copy)
+priv enum Next { Nothing, Packet { index: u64 }, Tick { node: u64 }, Revive { node: u64 }, NewOp, SendOp { id: u64 }, Fault }
+
+/// When a node's cores next want to be told the time, on the cluster's clock.
+priv fn Cluster.tick_at(c: Cluster, n: u64) -> Option<u64> {
+    let local = c.local(n)
+    let soonest: Option<u64> = c.nodes[n].own.next_wakeup_ms()
+    for at in [c.nodes[n].store.next_wakeup(), c.nodes[n].exec.next_wakeup_ms(), c.nodes[n].timers.next_wakeup_ms(local)] {
+        if at is .Some(t) { soonest = .Some(std.num.min(t, soonest ?? t)) }
+    }
+    let at = std.u64.saturating_sub(soonest?, c.nodes[n].skew_ms)
+    .Some(std.num.max(std.num.max(at, c.nodes[n].ticked_at + 1), c.nodes[n].paused_until))
+}
+
+/// The earliest thing that can happen next, and when. Things at the same time happen in the order
+/// listed here, so a late answer can reach a node before the node hears how late it is.
+priv fn Cluster.next(c: Cluster) -> (Next, u64) {
+    let next: Next = .Nothing
+    let at = std.u64.MAX
+    let seq = std.u64.MAX
+    for i in 0..c.flying.len() {
+        let f = c.flying[i]
+        if f.due_ms < at || (f.due_ms == at && f.seq < seq) {
+            next = .Packet { index: i }
+            at = f.due_ms
+            seq = f.seq
+        }
+    }
+    for n in 0..c.nodes.len() {
+        if !c.nodes[n].up {
+            if c.nodes[n].revive_at < at { next = .Revive { node: n }; at = c.nodes[n].revive_at }
+        } else if c.tick_at(n) is .Some(t) && t < at {
+            next = .Tick { node: n }
+            at = t
+        }
+    }
+    for id in c.waiting {
+        if c.ops[id].state is .Send { at_ms, .. } && at_ms < at { next = .SendOp { id }; at = at_ms }
+    }
+    if c.stormy && c.next_op_at < at { next = .NewOp; at = c.next_op_at }
+    if c.stormy && c.next_fault_at < at { next = .Fault; at = c.next_fault_at }
+    (next, at)
+}
+
+/// Let the next thing happen.
+priv fn Cluster.advance(mut c: Cluster) needs { std.sys.Fs } {
+    let (next, at) = c.next()
+    c.now = std.num.max(c.now, at)
+    c.step += 1
+    c.note('t', c.step, c.now)
+    match next {
+        .Nothing => c.broken("nothing can happen next"),
+        .Packet { index } => {
+            if (try c.flying.swap_remove(index)) is .Ok(f) { c.deliver(move f) }
+        },
+        .Tick { node } => {
+            c.note('k', node, c.nodes[node].boot)
+            c.nodes[node].ticked_at = c.now
+            c.feed(node, .Own(.Timer))
+            c.feed(node, .Store(.Tick))
+            c.feed(node, .Core(.Exec(.Tick)))
+            c.feed(node, .Core(.Timer(.Tick)))
+        },
+        .Revive { node } => {
+            c.note('r', node, c.nodes[node].boot)
+            c.boot(node)
+        },
+        .NewOp => c.new_op(),
+        .SendOp { id } => {
+            c.note('s', id, c.attempts.len())
+            c.send_op(id)
+        },
+        .Fault => c.node_fault(),
+    }
+    c.check_owners()
+    c.end_line()
+}
+
+priv fn Cluster.deliver(mut c: Cluster, move f: InFlight) needs { std.sys.Fs } {
+    let InFlight { seq, packet, .. } = move f
+    match move packet {
+        .ToBucket { from, request } => {
+            c.note('b', seq, from.node)
+            c.at_bucket(from, move request)
+        },
+        .Answer { to, event } => {
+            c.note('a', seq, to.boot)
+            // The process that asked is gone, and the new one asked for nothing.
+            if !c.nodes[to.node].up || c.nodes[to.node].boot != to.boot { return }
+            c.reach(to.node, seq, .Answer { to, event })
+        },
+        .Arrive { node, event } => {
+            c.note('m', seq, node)
+            if c.nodes[node].up { c.reach(node, seq, .Arrive { node, event }) }
+        },
+    }
+}
+
+/// Hand a packet to its node, or keep it at the door while the node is paused.
+priv fn Cluster.reach(mut c: Cluster, n: u64, seq: u64, move packet: Packet) needs { std.sys.Fs } {
+    if c.nodes[n].paused_until > c.now {
+        c.flying.push(InFlight { due_ms: c.nodes[n].paused_until, seq, packet })
+        return
+    }
+    match move packet {
+        .Answer { event, .. } => c.feed(n, move event),
+        .Arrive { event, .. } => c.feed(n, move event),
+        .ToBucket { .. } => {},
+    }
+}
+
+// ---- A run ----
+
+/// Everyone has an answer, every scheduled credit is paid, no wake entry is left over, and every
+/// account is unloaded.
+priv fn Cluster.settled(c: Cluster) -> bool {
+    c.waiting.is_empty() && c.bucket.entries.is_empty()
+        && !c.books.any({ b => b.pending() > 0 })
+        && !c.nodes.any({ n => !n.up || c.names.any({ a => n.exec.stage(a) != .Unloaded }) })
+}
+
+/// Restore each account into a fresh SQLite file, compare every row with the change files, and hash
+/// what is there.
+priv fn Cluster.final_audit(mut c: Cluster) needs { std.sys.Fs } fails { storage.DbError, BadAccount } {
+    for a in 0..c.names.len() {
+        let frames = restorable_frames(mut c.bucket.files, c.names[a])?
+        let db = storage.ActorDb.recover("/audit/a$a.db", c.names[a], std.i64.MAX.to_u64(), frames)?
+        defer storage.ActorDb.close(move db)
+        let books = Books.from_frames(frames)
+        let rows = db.rows()?
+        if db.txid() != books.txid || rows.len() != books.rows.len() { c.broken("account $a: SQLite and the change files disagree") }
+        for row in rows {
+            if books.rows.get_cloned(row.key) != .Some(row.val.clone()) { c.broken("account $a: SQLite and the change files disagree on ${row.key}") }
+            if row.key.starts_with("credit/") { c.report.timers_fired += 1 }
+            c.note('q', a, row.hash())
+        }
+        if books.fault() is .Some(why) { c.broken("account $a: $why") }
+        if c.told[a].lost(books) is .Some(why) { c.broken("account $a: $why") }
+    }
+    c.end_line()
+}
+
+/// Run one cluster in the file system the caller provides.
+pub fn run(plan: Plan) -> Report needs { std.sys.Fs } {
+    let c = Cluster.new(plan) catch {
+        ownership.BadTiming { .. } => return Report { seed: plan.seed, violation: .Some("the lease timing cannot work") },
+        std.sys.IoError { path, .. } => return Report { seed: plan.seed, violation: .Some("$path could not be made") },
+        ownership.BadActorId.Empty | ownership.BadActorId.TooLong => return Report { seed: plan.seed, violation: .Some("an actor's name is not usable") },
+    }
+    let start = c.now
+    for n in 0..plan.nodes {
+        c.nodes[n].skew_ms = c.faults.span(0, TIMING.skew_ms)
+        c.begin(n)
+    }
+    if plan.plant == .ClockBeyondSkew { c.nodes[0].skew_ms = TIMING.lease_ms * 2 }
+    while c.step < plan.steps && c.report.violation.is_none() { c.advance() }
+    c.calm()
+    while !c.settled() && c.report.violation.is_none() {
+        if c.step > plan.steps + SETTLE_STEPS { c.broken("the cluster did not settle") }
+        c.advance()
+    }
+    if c.report.violation.is_none() {
+        c.final_audit() catch {
+            BadAccount { .. } => c.broken("an account cannot be restored at the end"),
+            e => c.broken("the final restore: $e"),
+        }
+    }
+    c.report.steps = c.step
+    c.report.sim_ms = c.now - start
+    c.report.trace = c.trace.finish()
+    Cluster.close(move c)
+}

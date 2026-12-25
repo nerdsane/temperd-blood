@@ -1,0 +1,92 @@
+namespace dst
+
+/// Each way of running is timed this often, in turn, and the middle time counts.
+priv const ROUNDS: u64 = 5
+
+priv const USAGE: str = "usage: temperd-blood-storm [SEEDS] [STEPS] [FIRST_SEED]"
+
+/// The `i`th argument as a number above zero, or `fallback` if there is none.
+priv fn count_arg(args: Vec<str>, i: u64, fallback: u64) -> Option<u64> {
+    if i >= args.len() { return .Some(fallback) }
+    number(args[i])
+}
+
+priv fn median(move times: Vec<u64>) -> u64 {
+    times.sort()
+    times[times.len() / 2]
+}
+
+/// Milliseconds with one decimal.
+priv fn show_ms(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10}" }
+
+priv fn per_second(n: u64, ns: u64) -> u64 { n * 1_000_000_000 / std.num.max(ns, 1) }
+
+/// Two decimals of `a / b`.
+priv fn show_ratio(a: u64, b: u64) -> str {
+    let hundredths = a * 100 / std.num.max(b, 1)
+    let rest = hundredths % 100
+    "${hundredths / 100}.${rest / 10}${rest % 10}"
+}
+
+priv fn show_hex(x: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(x, 16, .Lower)
+    out.to_str() ?? ""
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn show_speed(name: str, t: Totals, ns: u64) needs { std.sys.Stdio } {
+    say("$name ${show_ms(ns)} ms   ${per_second(t.seeds, ns)} seeds/s   ${per_second(t.steps, ns)} steps/s   ${per_second(t.commits, ns)} SQLite commits/s")
+}
+
+/// Run a storm both ways, compare every trace, and say how fast each was. Exits 1 if a rule broke or
+/// the two ways differ.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let .Some(seeds) = count_arg(args, 0, 64) else { say(USAGE); return 2 }
+    let .Some(steps) = count_arg(args, 1, 600) else { say(USAGE); return 2 }
+    let .Some(first) = count_arg(args, 2, 0) else { say(USAGE); return 2 }
+    if seeds == 0 || args.len() > 3 { say(USAGE); return 2 }
+    let plan = plans(first, seeds, steps)
+
+    let in_turn: Vec<Report> = []
+    let at_once: Vec<Report> = []
+    let turn_ns: Vec<u64> = []
+    let once_ns: Vec<u64> = []
+    let width: u64 = 0
+    let steady = true
+    for round in 0..ROUNDS {
+        let t0 = std.perf.now_ns()
+        let one = run_in_turn(plan)
+        let t1 = std.perf.now_ns()
+        let all = provide { std.tasks.PoolTasks } {
+            width = std.tasks.Tasks.width()
+            run_at_once(plan)
+        }
+        let t2 = std.perf.now_ns()
+        turn_ns.push(t1 - t0)
+        once_ns.push(t2 - t1)
+        if round > 0 && (one != in_turn || all != at_once) { steady = false }
+        in_turn = one
+        at_once = all
+    }
+
+    let t = Totals.of(in_turn)
+    let same = steady && in_turn == at_once
+    let turn = median(move turn_ns)
+    let once = median(move once_ns)
+    say("temperd-blood storm: ${t.seeds} clusters (seeds $first to ${first + seeds - 1}), $steps steps of faults each, then settling")
+    say("")
+    say("steps ${t.steps}   simulated ${t.sim_ms / 1_000} s   SQLite commits ${t.commits}   requests acknowledged ${t.acked}")
+    say("crashes ${t.crashes}   pauses ${t.pauses}   failovers ${t.failovers}   restores ${t.restores}   unknown store outcomes ${t.unknowns}   timers fired ${t.timers_fired}")
+    say("violations ${t.violations}")
+    for r in in_turn { if r.violation is .Some(why) { say("  seed ${r.seed}: $why") } }
+    say("")
+    show_speed("in turn, 1 thread:    ", t, turn)
+    show_speed("at once, $width threads:  ", t, once)
+    say("speedup ${show_ratio(turn, once)}x (median of $ROUNDS rounds each)")
+    say("")
+    say("trace in turn ${show_hex(t.trace)}   at once ${show_hex(Totals.of(at_once).trace)}   ${if same { "identical, seed by seed" } else { "DIFFERENT" }}")
+    if same && t.violations == 0 { 0 } else { 1 }
+}

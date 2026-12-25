@@ -1,0 +1,123 @@
+namespace dst
+
+// The object store every node of one cluster shares, and the requests nodes send it. The cluster
+// decides when a request arrives, and whether it or its answer is lost.
+
+/// One run of one node. An answer meant for an earlier run is dropped.
+@derive(Copy, Eq, Show)
+pub struct Process { node: u64, boot: u64 }
+
+pub enum Request {
+    Lease { id: ownership.RequestId, op: ownership.StoreOp },
+    File { id: storage.RequestId, op: storage.StoreOp },
+    PutEntry { request: u64, key: str },
+    DeleteEntry { key: str },
+    ListEntries { request: u64, after: Option<str> },
+    ReadScanner { request: u64 },
+    WriteScanner { request: u64, expect: Option<str>, record: execution.ScannerRecord },
+}
+
+/// What a node's driver can be told.
+pub enum NodeEvent {
+    Own { event: ownership.Event },
+    Store { event: storage.Event },
+    Core { input: execution.Input },
+    /// The handler that began as `work` has ended.
+    HandlerDone { actor: u64, work: u64 },
+}
+
+/// Wake keys one listing returns at most, so scans have to page.
+priv const LIST_PAGE: u64 = 4
+
+/// Leases and the scanner record need conditional writes, change files are written once, and wake
+/// entries are empty, so each has the store that models it.
+pub struct Bucket {
+    records: ownership.MemStore,
+    files: storage.ObjectMap,
+    /// Wake entry keys, sorted.
+    entries: Vec<str>,
+}
+
+pub fn Bucket.new() -> Bucket {
+    Bucket { records: ownership.MemStore.new(), files: storage.ObjectMap.new(), entries: [] }
+}
+
+priv fn timer_event(event: execution.TimerEvent) -> NodeEvent { .Core(.Timer(event.clone())) }
+
+/// Carry out one request and say what its sender should hear. A delete has no answer.
+pub fn Bucket.serve(mut b: Bucket, request: Request) -> Option<NodeEvent> {
+    match request {
+        .Lease { id, op } => .Some(.Own(.Reply { id: id.clone(), resp: b.records.apply(op) })),
+        .File { id, op } => .Some(.Store(.Completed { id: id.clone(), reply: b.files.apply(op) })),
+        .PutEntry { request: r, key } => {
+            let at = b.entry_position(key)
+            let exists = at < b.entries.len() && b.entries[at] == key
+            if !exists { b.entries.insert(at, key.clone()) ?? () }
+            .Some(timer_event(.EntryPut { request: r, answer: if exists { .Exists } else { .Stored } }))
+        },
+        .DeleteEntry { key } => {
+            b.entries.retain { k => k != key }
+            .None
+        },
+        .ListEntries { request: r, after } => {
+            let from: u64 = if after is .Some(k) { b.entry_position(k) } else { 0 }
+            if after is .Some(k) && from < b.entries.len() && b.entries[from] == k { from += 1 }
+            let to = std.num.min(from + LIST_PAGE, b.entries.len())
+            let keys = b.entries.slice(from, to)
+            .Some(timer_event(.Listed { request: r, answer: .Listed { keys, more: to < b.entries.len() } }))
+        },
+        .ReadScanner { request: r } => {
+            let answer: execution.ScannerAnswer = match b.records.apply(.Get { key: execution.SCANNER_KEY.clone() }) {
+                .Ok { etag, body } => read_scanner(etag, body),
+                .NotFound => .Missing,
+                .PreconditionFailed | .Unknown => .Unknown,
+            }
+            .Some(timer_event(.ScannerRead { request: r, answer }))
+        },
+        .WriteScanner { request: r, expect, record } => {
+            let key: str = execution.SCANNER_KEY.clone()
+            let body = std.bytes.of_str(std.json.encode(record))
+            let op: ownership.StoreOp = match expect {
+                .Some(etag) => .PutIfMatch { key, etag: etag.clone(), body },
+                .None => .PutIfAbsent { key, body },
+            }
+            let stored = b.records.apply(op) is .Ok { .. }
+            .Some(timer_event(.ScannerWritten { request: r, stored }))
+        },
+    }
+}
+
+/// Where `key` is among the wake entries, or where it would go.
+pub fn Bucket.entry_position(b: Bucket, key: str) -> u64 {
+    b.entries.find_index({ k => k >= key }) ?? b.entries.len()
+}
+
+priv fn read_scanner(etag: str, body: Vec<u8>) -> execution.ScannerAnswer {
+    try {
+        .Found { etag: etag.clone(), record: std.json.decode<execution.ScannerRecord>(body.to_str()?)? }
+    } catch {
+        std.Malformed { .. } => .Unreadable { etag: etag.clone() },
+        std.json.Bad { .. } => .Unreadable { etag: etag.clone() },
+    }
+}
+
+/// The answer that says nobody knows whether the request was carried out.
+pub fn Request.unknown(request: Request) -> Option<NodeEvent> {
+    match request {
+        .Lease { id, .. } => .Some(.Own(.Reply { id: id.clone(), resp: .Unknown })),
+        .File { id, .. } => .Some(.Store(.Completed { id: id.clone(), reply: .Failed })),
+        .PutEntry { request: r, .. } => .Some(timer_event(.EntryPut { request: r, answer: .Unknown })),
+        .DeleteEntry { .. } => .None,
+        .ListEntries { request: r, .. } => .Some(timer_event(.Listed { request: r, answer: .Failed })),
+        .ReadScanner { request: r } => .Some(timer_event(.ScannerRead { request: r, answer: .Unknown })),
+        .WriteScanner { request: r, .. } => .Some(timer_event(.ScannerWritten { request: r, stored: false })),
+    }
+}
+
+/// The holder a lease record names, if the lease is held at `now_ms`. A router reads this to send a
+/// wake to the owner. It is only a hint.
+pub fn Bucket.holder(b: Bucket, actor: ownership.ActorId, now_ms: u64) -> Option<u64> {
+    let object = b.records.peek(ownership.lease_key(actor))?
+    let lease = try { ownership.Lease.decode(object.body)? } catch { ownership.BadLease.Length | ownership.BadLease.Format | ownership.BadLease.Status | ownership.BadLease.Actor => return .None }
+    if lease.status == .Held && now_ms < lease.expires_ms { .Some(lease.holder.node) } else { .None }
+}

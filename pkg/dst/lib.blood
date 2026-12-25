@@ -1,7 +1,0 @@
-namespace dst
-
-pub fn version() -> u32 { 1u32 }
-
-test "dst stub" {
-    assert version() == 1u32
-}
